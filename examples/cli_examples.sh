@@ -202,6 +202,10 @@ pb ls | jq '.[]' -crM | grep '.c'
 pb cp /config.json
 pb cp /config.json backup_config.json
 
+# Download a pattern file by path (v2/v3 firmware stores patterns under /p/, v4 under /x/)
+pb cp /p/wDn9FrZh8zZfKweL4
+pb cp /x/wDn9FrZh8zZfKweL4
+
 # Backup the stock index.html.gz
 pb cp /index.html.gz bak.index.html.gz
 
@@ -215,8 +219,9 @@ cat custom.html | gzip | pb cp /index.html.gz --write
 # Advanced / Debugging
 # ====================
 
-# Send raw JSON command to Websocket
-pb ws '{getConfig: true}'
+# Send raw JSON command to Websocket. --expect names a key in the reply to wait for;
+# without it the next text frame the Pixelblaze sends is printed, which may be unrelated.
+pb ws '{getConfig: true}' --expect pixelCount
 pb ws '{sendUpdates: false, getConfig: true, listPrograms: true, getUpgradeState: true, getPeers: 1}' | jq .
 
 # Set a raw property

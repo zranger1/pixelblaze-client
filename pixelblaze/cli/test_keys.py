@@ -143,7 +143,11 @@ def test_the_terminal_is_put_back_the_way_it_was_found():
             during = termios.tcgetattr(terminal.stream.fileno())
             assert during != before, "cbreak did not take"
             assert reader.active
-        assert termios.tcgetattr(terminal.stream.fileno()) == before
+        after = termios.tcgetattr(terminal.stream.fileno())
+        # macOS sets PENDIN in the local flags by itself when a terminal goes back to line buffering.
+        before[3] &= ~termios.PENDIN
+        after[3] &= ~termios.PENDIN
+        assert after == before
     finally:
         terminal.close()
 

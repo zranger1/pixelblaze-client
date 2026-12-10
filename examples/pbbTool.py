@@ -34,24 +34,65 @@ def pbbTool():
         # Read a Pixelblaze Binary Backup (PBB) from {fileName} and write only the patterns to the Pixelblaze at {ipAddress}.
         pbb = PBB.fromFile(fileName)
         pb = Pixelblaze(ipAddress)
+        # Work out what to upload first. v4 firmware stores patterns under /x/ in file format 3, earlier
+        # firmware under /p/ in format 2, so a pattern from a backup of the other kind is recompiled on the
+        # destination's compiler and stored at the destination's path. A pattern that does not convert
+        # stops the clone before anything is deleted.
+        uploads = []
+        failures = []
+        for filename in pbb.getFileList(PBB.fileTypes.filePattern | PBB.fileTypes.filePatternSetting):
+            contents = pbb.getFile(filename)
+            patternId = filename[3:].removesuffix(".c")
+            destination = pb.getPatternPath(patternId)
+            if filename.endswith(".c"):
+                destination += ".c"
+            else:
+                try:
+                    pbp = PBP.fromBytes(patternId, contents)
+                    if pbp.needsRecompile(pb): contents = pbp.recompiled(pb).binaryData
+                except Exception as e:
+                    failures.append(f"{filename} ({e})")
+            uploads.append((filename, destination, contents))
+        if failures:
+            print(f"Clone not started, could not convert {', '.join(failures)}")
+            return
+        # A clone leaves the playlist on the Pixelblaze as it is. Firmware before 3.70 is soft-bricked by a
+        # playlist that names a pattern it cannot load, so every pattern in the playlist has to be in the backup.
+        if (pb.getVersionMajor(), pb.getVersionMinor()) < (3, 70):
+            patternIds = {destination[3:] for filename, destination, contents in uploads if not destination.endswith(".c")}
+            missing = []
+            for playlistFile in pb.getFileList(PBB.fileTypes.filePlaylist):
+                playlist = pb.getFile(playlistFile)
+                if playlist:
+                    missing += [str(item.get('id')) for item in json.loads(playlist).get('items', []) if item.get('id') not in patternIds]
+            if missing:
+                print(f"Clone not started, the playlist on {ipAddress} names patterns that are not in the backup: {', '.join(missing)}")
+                return
         # Delete all the patterns that are currently loaded on the Pixelblaze.
         for filename in pb.getFileList(PBB.fileTypes.filePattern | PBB.fileTypes.filePatternSetting):
             if args.verbose: print(f"  Deleting {filename}")
             pb.deleteFile(filename)
-        # Upload all the pattern in this PixelBlazeBackup to the Pixelblaze.
-        for filename in pbb.getFileList(PBB.fileTypes.filePattern | PBB.fileTypes.filePatternSetting):
-            if args.verbose: print(f"  Uploading {filename}")
-            pb.putFile(filename, pbb.getFile(filename))
+        # Upload all the patterns in this PixelBlazeBackup to the Pixelblaze.
+        for filename, destination, contents in uploads:
+            if args.verbose: print(f"  Uploading {filename} as {destination}")
+            pb.putFile(destination, contents)
 
     def listPBB(pbb:PBB):
         if args.verbose:
             # List all the files on the filesystem by internal name.
             print(f"The backup of '{pbb.deviceName}' contains the following files:")
-            for fileName in pbb.getFileList():
+            fileNames = pbb.getFileList()
+            patternFiles = pbb.getFileList(PBB.fileTypes.filePattern | PBB.fileTypes.filePatternSetting)
+            for fileName in fileNames:
                 realName = ""
-                if fileName.startswith('/p/'):
+                # Patterns live under /p/ (v2, v3) or /x/ (v4). A ".c" file holds a pattern's control values
+                # and can outlive its pattern, so only look up the name when the pattern file is present.
+                if fileName in patternFiles:
                     if fileName.endswith('.c'):
-                        realName = f"({PBP.fromBytes(pathlib.Path(fileName[3:]).stem, pbb.getFile(fileName[:-2])).name} controls)"
+                        if fileName[:-2] in fileNames:
+                            realName = f"({PBP.fromBytes(pathlib.Path(fileName[3:]).stem, pbb.getFile(fileName[:-2])).name} controls)"
+                        else:
+                            realName = "(controls of a pattern that is not in this backup)"
                     else:
                         realName = f"  ({PBP.fromBytes(pathlib.Path(fileName[3:]).stem, pbb.getFile(fileName)).name})"
                 print(f'  {fileName} {realName}')
