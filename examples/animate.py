@@ -1,7 +1,38 @@
 #!/usr/bin/env python3
 import argparse
+import math
+import time
 from PIL import Image, ImageSequence
 from pixelblaze import *
+
+# A listener pattern that receives and displays the frames. It is compiled on the Pixelblaze's own
+# compiler at run time, so the same source works on v2, v3 and v4 firmware.
+patternSource = """
+//  A buffer to contain the received pixels.
+export var pixels = array(pixelCount);
+export var frameNumber = -1;
+
+//  Working storage to split out the frame components.
+var _r = array(pixelCount), _g = array(pixelCount), _b = array(pixelCount);
+
+// A render function to display the received pixels.
+var currentFrame = -1;
+export function beforeRender(delta) {
+    //  Wait until it's time to display the next frame.
+    if (currentFrame == frameNumber) return;
+    currentFrame = frameNumber;
+    //  Break apart the frame buffer into its RGB components. Each value is the 24-bit RGB number divided by 512.
+    pixels.forEach((v, i, a) => {
+        _r[i] = (v >> 7) & 0xff; _g[i] = (v << 1) & 0xff;  _b[i] = (v << 9) & 0xff;
+    });
+}
+
+var matrixWidth = sqrt(pixelCount);
+export function render2D(index, x, y) {
+    var offset = trunc((trunc(y * matrixWidth) + x) * matrixWidth);
+    rgb(_r[offset] / 255, _g[offset] / 255, _b[offset] / 255);
+}
+"""
 
 if __name__ == "__main__":
 
@@ -23,37 +54,9 @@ if __name__ == "__main__":
             frameSize = int(math.sqrt(pixelCount))
             print(f"Pixelblaze has {pixelCount} pixels; assuming a square matrix of {frameSize}x{frameSize} pixels.")
 
-            # Download the bytecode of a listener pattern that receives and displays the frames:
-            #
-            #    //  A buffer to contain the received pixels.
-            #    export var pixels = array(pixelCount);
-            #    export var frameNumber = -1;
-            #
-            #    //  Working storage to split out the frame components.
-            #    var _r = array(pixelCount), _g = array(pixelCount), _b = array(pixelCount);
-            #
-            #    // A render function to display the received pixels.
-            #    var currentFrame = -1;
-            #    export function beforeRender(delta) {
-            #        //  Wait until it's time to display the next frame.
-            #        if (currentFrame == frameNumber) return;
-            #        currentFrame = frameNumber;
-            #        //  Break apart the frame buffer into its RGB components.
-            #        pixels.forEach((v, i, a) => { 
-            #            _r[i] = (v >> 8) & 0xff; _g[i] = v & 0xff;  _b[i] = (v << 8) & 0xff; 
-            #        });
-            #    }
-            #
-            #    var matrixWidth = sqrt(pixelCount);
-            #    export function render2D(index, x, y) {
-            #        var offset = trunc((trunc(y * matrixWidth) + x) * matrixWidth);
-            #        rgb(_r[offset] / 255, _g[offset] / 255, _b[offset] / 255);
-            #    }
-            #
-            # The bytecode was extracted from a Pixelblaze Binary Pattern, downloaded 
-            # and exploded into its constituent parts using the PBP class.
-            patternBytecode = bytes(bytearray.fromhex('A0010000390000000B0000002B01000017010100290100000000FFFF17010200290100000B0000002B01000017010300290100000B0000002B01000017010400290100000B0000002B01000017010500290100000000FFFF17010600290100007800000017010700290100000B00000071010000170108002901000094000000170109002901000001000000090000030D00FDFF00000800470200000000FF003F0200000B0003000D00FEFF55030000290100000D00FDFF0000FF003F0200000B0004000D00FEFF55030000290100000D00FDFF00000800450200000000FF003F0200000B0005000D00FEFF550300002901000005000000090000010B0006000B000200510200001B014200050000000B00020017010600290100000B000100420000008D0200002901000005000000090001030D00FFFF0B00080039020000890100000D00FEFF350200000B000800390200008901000019010200290100000B0003000D000200330200000000FF003B0200000B0004000D000200330200000000FF003B0200000B0005000D000200330200000000FF003B0200007D030900290100000500000001000000706978656C7300020000006672616D654E756D62657200070000006265666F726552656E646572000900000072656E646572324400'))
-            print("Downloading pixel proxy pattern.")
+            # Compile the listener pattern on the Pixelblaze's compiler and send it to the renderer.
+            print("Compiling and downloading pixel proxy pattern.")
+            patternBytecode = pb.compilePattern(patternSource)
             pb.sendPatternToRenderer(patternBytecode, {})
 
             # Set an exception handler to catch [Ctrl-C].
@@ -68,15 +71,16 @@ if __name__ == "__main__":
                         convertedFrame = frame.convert(mode='RGB')
                         # Rescale this frame to match the Pixelblaze's dimensions.
                         resizedFrame = convertedFrame.resize((frameSize, frameSize), resample=Image.Resampling.NEAREST)
-                        # Pack the RGB tuples into longwords.
+                        # Pack each RGB tuple into one number. The 24-bit RGB value divided by 512 is positive and
+                        # below 32768, so it is exact both in the 16.16 fixed point numbers of v2 and v3 firmware
+                        # and in the 32-bit floats of v4 firmware.
                         packed = []
                         tupNum = 0
                         for tup in list(resizedFrame.getdata()):
                             r = tup[0]
                             g = tup[1]
                             b = tup[2]
-                            longWord = ((r << 24) | (g << 16) | (b << 8)) / 65536
-                            if longWord > 32767: longWord -= 65536
+                            longWord = ((r << 16) | (g << 8) | b) / 512
                             packed.append(longWord)
                             tupNum += 1
                         # Set the pattern variables to the (R, G, B) values specified.

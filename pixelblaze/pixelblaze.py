@@ -65,14 +65,15 @@ __version__ = "1.1.8"
 
 #   Standard library imports.
 import sys
+import math  # not used here, but scripts that do `from pixelblaze import *` rely on it
 import socket
 
 import select
 import errno
 import json
 import time
+import re
 import threading
-import math
 import random
 import base64
 import binascii
@@ -215,7 +216,9 @@ class Pixelblaze:
     - [`getSequencerMode`](#method-getSequencerMode)/[`setSequencerMode`](#method-setSequencerMode)
     - [`getSequencerState`](#method-getSequencerState)/[`setSequencerState`](#method-setSequencerState)
     - [`getSequencerShuffleTime`](#method-getSequencerShuffleTime)/[`setSequencerShuffleTime`](#method-setSequencerShuffleTime)
+    - [`getTransitionDuration`](#method-getTransitionDuration)/[`setTransitionDuration`](#method-setTransitionDuration)
     - [`getSequencerPlaylist`](#method-getSequencerPlaylist)/[`addToSequencerPlaylist`](#method-addToSequencerPlaylist)/[`setSequencerPlaylist`](#method-setSequencerPlaylist)
+    - [`setPlaylistPosition`](#method-setPlaylistPosition)
 
     *SAVED PATTERNS section*
 
@@ -232,11 +235,24 @@ class Pixelblaze:
     - [`getPatternSourceCode`](#method-getPatternSourceCode)
     - [`sendPatternToRenderer`](#method-sendPatternToRenderer)
     - [`savePattern`](#method-savePattern)
+    - [`compilePattern`](#method-compilePattern)
 
     **MAPPER tab**
     - [`createMapData`](#method-createMapData)
     - [`getMapFunction`](#method-getMapFunction)/[`setMapFunction`](#method-setMapFunction)
     - [`getMapData`](#method-getMapData)/[`setMapData`](#method-setMapData)
+    - [`getMapperFit`](#method-getMapperFit)
+
+    **PALETTES tab (v4 only)**
+
+    - [`getPaletteTimer`](#method-getPaletteTimer)/[`setPaletteTimer`](#method-setPaletteTimer)
+    - [`getPaletteBlendTime`](#method-getPaletteBlendTime)/[`setPaletteBlendTime`](#method-setPaletteBlendTime)
+
+    **CONTROLS tab (v4 only)**
+
+    - [`getOscPort`](#method-getOscPort)/[`setOscPort`](#method-setOscPort)
+    - [`getDmxConfig`](#method-getDmxConfig)/[`setDmxConfig`](#method-setDmxConfig)
+    - [`getRemoteStatus`](#method-getRemoteStatus)/[`getInputStatus`](#method-getInputStatus)/[`getDmxStatus`](#method-getDmxStatus)
 
     **SETTINGS tab**
 
@@ -263,9 +279,21 @@ class Pixelblaze:
     - [`getCpuSpeed`](#method-getCpuSpeed)/[`setCpuSpeed`](#method-setCpuSpeed)
     - [`getNetworkPowerSave`](#method-getNetworkPowerSave)/[`setNetworkPowerSave`](#method-setNetworkPowerSave)
 
+    ***GROUP SYNC section***
+
+    - [`getNodeId`](#method-getNodeId)/[`setNodeId`](#method-setNodeId)
+    - [`getLeaderId`](#method-getLeaderId)/[`setLeaderId`](#method-setLeaderId)
+    - [`getLeaderGoneTimeout`](#method-getLeaderGoneTimeout)/[`setLeaderGoneTimeout`](#method-setLeaderGoneTimeout)
+    - [`refreshPeerDetail`](#method-refreshPeerDetail)
+
+    ***SENSOR INPUT SOURCES section***
+
+    - [`getSensorSources`](#method-getSensorSources)/[`setSensorSources`](#method-setSensorSources)
+
     ***UPDATES section***
 
     - [`getUpdateState`](#method-getUpdateState)/[`installUpdate`](#method-installUpdate)/[`installFirmwareFile`](#method-installFirmwareFile)
+    - [`getUpdateTarget`](#method-getUpdateTarget)/[`repairFirmware`](#method-repairFirmware)
     - [`getVersion`](#method-getVersion)/[`getVersionMajor`](#method-getVersionMajor)/[`getVersionMinor`](#method-getVersionMinor)/
 
     ***BACKUPS section***
@@ -278,21 +306,26 @@ class Pixelblaze:
     - [`getBrandName`](#method-getBrandName)/[`setBrandName`](#method-setBrandName)
     - [`getSimpleUiMode`](#method-getSimpleUiMode)/[`setSimpleUiMode`](#method-setSimpleUiMode)
     - [`getLearningUiMode`](#method-getLearningUiMode)/[`setLearningUiMode`](#method-setLearningUiMode)
+    - [`getSavePatternOnButton`](#method-getSavePatternOnButton)/[`setSavePatternOnButton`](#method-setSavePatternOnButton)
 
     **GLOBAL CONTROLS**
 
     - [`getBrightnessSlider`](#method-getBrightnessSlider)/[`setBrightnessSlider`](#method-setBrightnessSlider)
+    - [`getPower`](#method-getPower)/[`setPower`](#method-setPower)
 
     **LOW-LEVEL SEND/RECEIVE**
 
     - [`wsReceive`](#method-wsreceive)
     - [`wsSendJson`](#method-wssendjson)
     - [`wsSendBinary`](#method-wssendbinary)
+    - [`sendOscPacket`](#method-sendoscpacket)
+    - [`getPeers`](#method-getpeers)
 
     **FILESYSTEM**
 
     - [`getFileList`](#method-getfilelist)
     - [`getFile`](#method-getfile)/[`putFile`](#method-putfile)/[`deleteFile`](#method-deletefile)
+    - [`getPatternPath`](#method-getpatternpath)/[`getProgramFileVersion`](#method-getprogramfileversion)
 
     **STATISTICS**
 
@@ -301,6 +334,7 @@ class Pixelblaze:
     - [`getUptime`](#method-getUptime)
     - [`getStorageSize`](#method-getStorageSize)
     - [`getStorageUsed`](#method-getStorageUsed)
+    - [`getBeat`](#method-getBeat)
 
     """
 
@@ -312,6 +346,9 @@ class Pixelblaze:
     # the connection on :81, then never answers the upgrade) blocks the
     # calling thread forever. See _open().
     default_open_timeout = 4
+    # Seconds to wait for the ack of a binary frame. The Pixelblaze acks a frame when it has finished
+    # with it, and a write to flash can take 10 seconds.
+    default_binary_ack_timeout = 15
     max_open_retries = 5
     ws = None
     connected = False
@@ -329,6 +366,9 @@ class Pixelblaze:
     latestSequencer = None
     latestExpander = None
     latestVersion = None
+    latestPreviewImageId = None  # pattern id of the saved preview image that arrived last
+    latestCompiler = (None, None)  # firmware version, and the compiler that version serves
+    _partials = None  # in-flight chunked binary messages, keyed by message type (and pattern id for previews)
     latestUpdateCheck = None
     connectionBroken = False
 
@@ -552,7 +592,8 @@ class Pixelblaze:
                                                               timeout=self.default_open_timeout)
                     break
                 except (websocket._exceptions.WebSocketConnectionClosedException,
-                        websocket._exceptions.WebSocketBadStatusException):
+                        websocket._exceptions.WebSocketBadStatusException,
+                        ConnectionResetError):
                     # Connection failed - retry after a short delay
                     retryCount += 1
                     if retryCount >= self.max_open_retries:
@@ -561,13 +602,14 @@ class Pixelblaze:
 
             self.ws.settimeout(self.default_recv_timeout)
             self.connected = True
-            self._connection_maint()
             # Reset our caches so we'll get them afresh.
             self.latestStats = None
             self.latestUpdateCheck = None
             self.latestVersion = None
             self.latestSequencer = None
             self.latestExpander = None
+            self._partials = {}
+            self._connection_maint()
 
     def _close(self):
         """Close websocket connection."""
@@ -587,6 +629,12 @@ class Pixelblaze:
         getProgramList = 7  # from client to PB
         putPixelMap = 8  # from client to PB
         ExpanderConfig = 9  # from client to PB *and* PB to client
+        paletteConfig = 10  # from client to PB *and* PB to client (v4)
+        sensorConfig = 11  # from client to PB *and* PB to client (v4)
+        remotesConfig = 12  # from client to PB *and* PB to client (v4)
+        routesConfig = 13  # from client to PB *and* PB to client (v4)
+        inputsConfig = 14  # from client to PB *and* PB to client (v4)
+        oscPacket = 15  # from client to PB (v4)
         # SPECIAL MESSAGE TYPES: These aren't part of the Pixelblaze protocol; they're flags for the state machine.
         specialConfig = -1
         specialStats = -2
@@ -598,71 +646,99 @@ class Pixelblaze:
         frameMiddle = 2
         frameLast = 4
 
-    def wsReceive(self, *, binaryMessageType: messageTypes = None) -> Union[str, bytes, None]:
+    def _dispatchFrame(self, frame) -> tuple:
+        """Classify one received frame and update the caches it feeds.
+
+        Every frame read from the socket passes through here, whether or not anyone is waiting for it,
+        so unsolicited state and chunked messages are never lost.
+
+        Returns:
+            tuple: ("text", dict) for a JSON frame, or (frameType, payload) for a binary frame where payload is
+            None until the last chunk of the message has arrived.
+        """
+        if not frame:
+            return "text", {}  # empty payload, as on a close frame
+        if type(frame) is str:
+            try:
+                message = json.loads(frame)
+            except ValueError:
+                return "text", {}
+            # Unsolicited state is cached by key presence. The Pixelblaze makes no guarantee about key order
+            # and a frame can carry several groups at once.
+            if "fps" in message: self.latestStats = frame
+            if "activeProgram" in message: self.latestSequencer = frame
+            return "text", message
+
+        frameType = frame[0]
+        if frameType == self.messageTypes.previewFrame:
+            return frameType, frame[1:]  # type byte, then RGB bytes. No chunk flags.
+
+        # Chunked message: type, flags, then the body. Saved previews also carry the 17-byte pattern id in
+        # every chunk, and partials are keyed by it so previews of different patterns can interleave.
+        frameFlags = frame[1]
+        if frameType == self.messageTypes.previewImage:
+            key, body = (frameType, frame[2:19]), frame[19:]
+        else:
+            key, body = frameType, frame[2:]
+        if frameFlags & self.frameTypes.frameFirst.value:
+            self._partials[key] = bytearray(body)
+        elif key in self._partials:
+            self._partials[key] += body
+        else:
+            return frameType, None  # continuation of a message whose start we never saw
+        if not (frameFlags & self.frameTypes.frameLast.value):
+            return frameType, None
+        message = bytes(self._partials.pop(key))
+        if frameType == self.messageTypes.ExpanderConfig:
+            self.latestExpander = self.__decodeExpanderData(message)
+        if frameType == self.messageTypes.previewImage:
+            self.latestPreviewImageId = key[1].decode('utf-8', errors='replace')
+        return frameType, message
+
+    def wsReceive(self, *, binaryMessageType: messageTypes = None, textKeys=None, timeout: float = None) -> Union[str, bytes, None]:
         """Wait for a message of a particular type from the Pixelblaze.
 
         Args:
-            binaryMessageType (messageTypes, optional): The type of binary message to wait for (if None, waits for a text message). Defaults to None.
+            binaryMessageType (messageTypes, optional): The type of binary message to wait for. Defaults to None.
+            textKeys (set, optional): JSON keys, any one of which identifies the text reply to wait for. A sequencer
+                state frame answers only a wait for "activeProgram". True waits for the next text frame that is not
+                statistics or sequencer state, and is the default when no binaryMessageType is given either. Defaults to None.
+            timeout (float, optional): The number of seconds to wait. Defaults to None, which waits for the receive timeout.
 
         Returns:
             Union[str, bytes, None]: The message received from the Pixelblaze (of type bytes for binaryMessageTypes, otherwise of type str), or None if a timeout occurred.
         """
-        message = None
+        if binaryMessageType is None and textKeys is None: textKeys = True
         startTime = self._time_in_millis()
+        if timeout is None: timeout = max(self.default_recv_timeout, self.ws.gettimeout() or 0)
+        timeoutMillis = 1000 * timeout
         # loop until we have all the packets we want or we hit timeout.
         while True:
+            if (self._time_in_millis() - startTime) > timeoutMillis:
+                return None
             try:
                 frame = self.ws.recv()
-                if type(frame) is str:
-                    # Some frames are sent unrequested and often interrupt the conversation; we'll just
-                    # just save the most recent one and retrieve it later when we want it.
-                    if frame.startswith('{"fps":'):
-                        self.latestStats = frame
-                        if binaryMessageType is self.messageTypes.specialStats: return frame
-                    elif frame.startswith('{"activeProgram":'):
-                        self.latestSequencer = frame
-                        if binaryMessageType is self.messageTypes.specialConfig: return frame
-                    # We wanted a text frame, we got a text frame.
-                    elif binaryMessageType is None:
+                kind, payload = self._dispatchFrame(frame)
+                if kind == "text":
+                    if textKeys is True:
+                        if "fps" not in payload and "activeProgram" not in payload: return frame
+                    elif textKeys and not textKeys.isdisjoint(payload):
+                        # Sequencer state arrives unprompted and has keys that replies also have (playlist),
+                        # so it answers only a wait for activeProgram.
+                        if "activeProgram" not in payload or "activeProgram" in textKeys: return frame
+                    elif binaryMessageType is self.messageTypes.specialStats and "fps" in payload:
                         return frame
-                else:
-                    frameType = frame[0]
-                    if frameType == self.messageTypes.previewFrame.value:
-                        # This packet type doesn't have frameType flags.
-                        if binaryMessageType == self.messageTypes.previewFrame:
-                            return frame[19:]
-                        else:
-                            continue  # We weren't looking for a preview frame, so ignore it.
+                    elif binaryMessageType is self.messageTypes.specialConfig and "activeProgram" in payload:
+                        return frame
+                elif kind == binaryMessageType:
+                    startTime = self._time_in_millis()  # a chunk of the wanted message extends the deadline
+                    if payload is not None: return payload
+                elif kind == self.messageTypes.ExpanderConfig and payload is not None \
+                        and binaryMessageType is self.messageTypes.specialConfig:
+                    return payload
 
-                    # Check the flags to see if we need to read more packets.
-                    frameFlags = frame[1]
-                    if message is None and not (
-                            frameFlags & self.frameTypes.frameFirst.value): raise  # The first frame must be a start frame
-                    if message is not None and (
-                            frameFlags & self.frameTypes.frameFirst.value): raise  # We shouldn't get a start frame after we've started
-                    if message is None:
-                        message = frame[2:]  # Start with the first packet...
-                    else:
-                        message += frame[2:]  # ...and append the rest until we reach the end.
-
-                    # If we've received all the packets, deal with the message.
-                    if frameFlags & self.frameTypes.frameLast.value:
-                        # Expander config frames are ONLY sent during a config request, but they sometimes arrive
-                        # out of order so we'll save them and retrieve them separately.
-                        if frameType == self.messageTypes.ExpanderConfig:
-                            self.latestExpander = self.__decodeExpanderData(frame[2:])
-                            if binaryMessageType == self.messageTypes.specialConfig: return message
-                            continue
-                        if frameType != binaryMessageType:
-                            # print(f"got unwanted binary frame type {frameType} (wanted {binaryMessageType})")
-                            traceback.print_stack()
-                            continue  # skip this unwanted binary frame (which shouldn't really happen anyway)
-                        return message
-
-            except websocket._exceptions.WebSocketTimeoutException:  # timeout -- we can just ignore this
-                endTime = self._time_in_millis()
-                if (endTime - startTime) > (1000 * self.default_recv_timeout):
-                    return None
+            except websocket._exceptions.WebSocketTimeoutException:  # the deadline check at the top of the loop decides
+                pass
 
             except websocket._exceptions.WebSocketConnectionClosedException:  # try reopening
                 # print("wsReceive reconnection")
@@ -697,26 +773,26 @@ class Pixelblaze:
         This is needed to keep the connection alive during extended sessions
         where the application is mostly sending data to the Pixelblaze
 
-        It keeps the receive buffer clear of stray packets, and since connection maintenance
-        is handled by ws.recv(), keeps the connection alive.  Otherwise it'll time out and hang or
-        disconnect after about 10 minutes.
+        Every frame read here goes through _dispatchFrame, so unsolicited state and in-flight chunked
+        messages are kept. Since connection maintenance is handled by ws.recv(), this also keeps the
+        connection alive.  Otherwise it'll time out and hang or disconnect after about 10 minutes.
         """
         while True:
             ready = select.select([self.ws.sock], [], [], 0)
             if not ready[0]:
                 break
             try:
-                self.ws.recv()
-            except:
-                raise
+                self._dispatchFrame(self.ws.recv())
+            except websocket._exceptions.WebSocketTimeoutException:
+                break
 
     def wsSendJson(self, command: dict, *, expectedResponse=None, waitForAnyResponse=False) -> Union[str, bytes, None]:
         """Send a JSON-formatted command to the Pixelblaze, and optionally wait for a suitable response.
 
         Args:
             command (dict): A Python dictionary which will be sent to the Pixelblaze as a JSON command.
-            expectedResponse (str, optional): If present, the initial key of the expected JSON response to the command. Defaults to None.
-            waitForAnyResponse (bool, optional): If True and expectedResponse is None, wait for any non-chatty text response. Defaults to False (fire-and-forget).
+            expectedResponse (str, optional): If present, a key carried by the JSON reply to the command (or a messageTypes for a binary reply). Defaults to None.
+            waitForAnyResponse (bool, optional): If True and expectedResponse is None, return the next text frame that is not a statistics or sequencer state frame. That frame is whatever the Pixelblaze sent next, not necessarily a reply to this command. Defaults to False (fire-and-forget).
 
         Returns:
             Union[str, bytes, None]: The message received from the Pixelblaze (of type bytes for binaryMessageTypes, otherwise of type str), or None if a timeout occurred.
@@ -734,27 +810,13 @@ class Pixelblaze:
                     # If the pipe broke while we were sending, restart from the beginning.
                 if self.connectionBroken: break
 
-                # Wait for the expected response (or any non-chatty response if waitForAnyResponse=True).
-                response = None
-                while True:
-                    # Loop until we get the right text response.
-                    if type(expectedResponse) is str:
-                        if expectedResponse == "activeProgram":
-                            response = self.wsReceive(binaryMessageType=self.messageTypes.specialConfig)
-                        else:
-                            response = self.wsReceive(binaryMessageType=None)
-                        if response is None: break
-                        if response.startswith(f'{{"{expectedResponse}":'): break
-                    # Or the right binary response.
-                    elif type(expectedResponse) is self.messageTypes:
-                        response = self.wsReceive(binaryMessageType=expectedResponse)
-                        break
-                    # Or just accept any non-chatty text response.
-                    elif waitForAnyResponse:
-                        response = self.wsReceive(binaryMessageType=None)
-                        break
-                # Now that we've got the right response, return it.
-                return response
+                # Wait for the reply.
+                if type(expectedResponse) is str:
+                    return self.wsReceive(textKeys={expectedResponse})
+                elif type(expectedResponse) is self.messageTypes:
+                    return self.wsReceive(binaryMessageType=expectedResponse)
+                else:
+                    return self.wsReceive(textKeys=True)
 
             except websocket._exceptions.WebSocketConnectionClosedException:
                 self.connectionBroken = True
@@ -780,11 +842,14 @@ class Pixelblaze:
         Args:
             binaryMessageType (messageTypes, optional): The type of binary message to send.
             blob (bytes): The message body to be sent.
-            expectedResponse (str, optional): If present, the initial key of the expected JSON response to the command. Defaults to None.
+            expectedResponse (str, optional): If present, a key carried by the JSON response to each chunk (or a messageTypes for a binary response). Defaults to None.
 
         Returns:
-            response: The message received from the Pixelblaze (of type bytes for binaryMessageTypes, otherwise of type str), or None if a timeout occurred.
+            response: The message received from the Pixelblaze for the last chunk (of type bytes for binaryMessageTypes, otherwise of type str), or None if a timeout occurred. When a chunk gets no JSON response, the chunks after it are not sent.
         """
+        # v3 firmware before 3.21 acks a binary frame twice, once when the frame arrives and once when it has finished with it.
+        responsesPerChunk = 1
+        if expectedResponse == "ack" and (3, 0) <= self._versionMajorMinor() < (3, 21): responsesPerChunk = 2
         self.connectionBroken = False
         while True:
             try:
@@ -813,17 +878,14 @@ class Pixelblaze:
                     # If the pipe broke while we were sending, restart from the beginning.
                     if self.connectionBroken: break
 
-                    # Wait for the expected response.
-                    while True:
-                        # Loop until we get the right text response.
-                        if type(expectedResponse) is str:
-                            response = self.wsReceive(binaryMessageType=None)
-                            if response is None: break
-                            if response.startswith(f'{{"{expectedResponse}":'): break
-                        # Or the right binary response.
-                        elif type(expectedResponse) is self.messageTypes:
-                            response = self.wsReceive(binaryMessageType=expectedResponse)
-                            break
+                    # Wait for the expected response. The Pixelblaze acks every binary chunk, and drops a
+                    # chunk that arrives before it has finished with the one before.
+                    if type(expectedResponse) is str:
+                        for _ in range(responsesPerChunk):
+                            response = self.wsReceive(textKeys={expectedResponse}, timeout=self.default_binary_ack_timeout)
+                            if response is None: return None
+                    elif type(expectedResponse) is self.messageTypes:
+                        response = self.wsReceive(binaryMessageType=expectedResponse)
                 # Now that we've sent all the chunks, return the last status received.
                 return response
 
@@ -849,33 +911,14 @@ class Pixelblaze:
                 self._open()
                 # raise
 
-    def wsSendBinaryChunked(self, binaryMessageType: messageTypes, payload: bytes, *, maxFrameSize: int = 1280, sleepTime: float = 0.02):
-        """Fire-and-forget chunked binary send with no per-chunk ack wait.
-
-        Sibling of `wsSendBinary` for message types where waiting on a
-        per-chunk response is unreliable (e.g. `putSourceCode`). Builds the
-        2-byte frame header internally, filling byte 1 with the continuation
-        flags for each chunk.
+    def sendOscPacket(self, packet: bytes):
+        """Sends a prebuilt OSC packet to the Pixelblaze over the websocket (v4 firmware).
 
         Args:
-            binaryMessageType (messageTypes): The binary message type to send.
-            payload (bytes): The body to send, split at `maxFrameSize`.
-            maxFrameSize (int, optional): Chunk size in bytes. Defaults to 1280.
-            sleepTime (float, optional): Delay between chunks in seconds. Defaults to 0.02.
+            packet (bytes): A complete OSC packet of 1 to 6144 bytes. The Pixelblaze reads each websocket frame as one whole packet, so a packet cannot be split.
         """
-        frameHeader = bytearray(2)
-        frameHeader[0] = binaryMessageType.value
-        for i in range(0, len(payload), maxFrameSize):
-            flags = self.frameTypes.frameNone
-            if i == 0:
-                flags |= self.frameTypes.frameFirst
-            if (len(payload) - i) > maxFrameSize:
-                flags |= self.frameTypes.frameMiddle
-            else:
-                flags |= self.frameTypes.frameLast
-            frameHeader[1] = flags.value
-            self.ws.send_binary(bytes(frameHeader) + payload[i:i + maxFrameSize])
-            time.sleep(sleepTime)
+        if not 0 < len(packet) <= 6144: raise ValueError(f"an OSC packet must be 1 to 6144 bytes to fit in one frame, got {len(packet)}")
+        self.wsSendBinary(self.messageTypes.oscPacket, packet, expectedResponse="ack")
 
     def getPeers(self) -> list[dict]:
         """Returns the sync-group peers this Pixelblaze is aware of.
@@ -928,6 +971,9 @@ class Pixelblaze:
     def getFileList(self, fileTypes: fileTypes = fileTypes.fileAll) -> list[str]:
         """Returns a list of all the files of a particular type stored on the Pixelblaze's filesystem.
 
+        A file under "/p/" or "/x/" is a pattern, or the settings of a pattern, only when it is named for
+        a pattern ID. Any other file there is a `fileOther`.
+
         For Pixelblazes running firmware versions lower than 2.29/3.24 (the point at which
         the necessary API was introduced), the list includes the names of optional configuration
         files that may or may not exist on a particular Pixelblaze, depending on its setup.
@@ -961,11 +1007,13 @@ class Pixelblaze:
         # Filter the list depending on the fileTypes requested.
         for fileName in list(fileList):
             # fileConfigs:
-            if fileName[1:] in ["config.json", "config2.json", "obconf.dat", "pixelmap.txt", "pixelmap.dat"]:
+            if fileName[1:] in ["config.json", "config2.json", "obconf.dat", "pixelmap.txt", "pixelmap.dat",
+                                "sensors.dat", "palettes.dat", "remotes.dat", "routes.dat", "inputs.dat"]:
                 if not bool(fileTypes & self.fileTypes.fileConfig):
                     fileList.remove(fileName)
-            # filePatterns and filePatternSettings:
-            elif fileName.startswith("/p/"):
+            # filePatterns and filePatternSettings, which are named for a pattern ID. Any other file in these
+            # directories, such as the "/p/tmp" of a save that did not finish, is a fileOther.
+            elif (fileName.startswith("/p/") or fileName.startswith("/x/")) and self.isPatternId(fileName[3:].removesuffix(".c")):
                 if fileName.endswith(".c"):
                     # filePatternSettings:
                     if not bool(fileTypes & self.fileTypes.filePatternSetting):
@@ -991,6 +1039,25 @@ class Pixelblaze:
         # Return the filtered list.
         fileList.sort()
         return fileList
+
+    def getPatternPath(self, patternId: str) -> str:
+        """Returns the filesystem path of a pattern on this Pixelblaze.
+
+        Args:
+            patternId (str): The patternId of the desired pattern.
+
+        Returns:
+            str: "/x/{patternId}" on v4 firmware, "/p/{patternId}" on earlier firmware.
+        """
+        return f"/x/{patternId}" if self.getVersionMajor() >= 4 else f"/p/{patternId}"
+
+    def getProgramFileVersion(self) -> int:
+        """Returns the pattern file format version this Pixelblaze's firmware stores and loads.
+
+        Returns:
+            int: 3 on v4 firmware, 2 on earlier firmware.
+        """
+        return 3 if self.getVersionMajor() >= 4 else 2
 
     def getFile(self, fileName: str) -> bytes:
         """Downloads a file from the Pixelblaze using the HTTP API.
@@ -1131,6 +1198,18 @@ class Pixelblaze:
         if savedStatistics is None: savedStatistics = self.getStatistics()
         return savedStatistics.get('storageSize')
 
+    def getBeat(self, savedStatistics: dict = None) -> dict:
+        """Returns the tempo the Pixelblaze is currently tracking from sound (v4 firmware).
+
+        Args:
+            savedStatistics (dict, optional): If provided, extracts the value from the results of a previous call to `getStatistics`; otherwise, fetches the statistics from the Pixelblaze anew. Defaults to None.
+
+        Returns:
+            dict: The tempo estimate, with "periodMs", "phaseMs" and "confidence", or None while the Pixelblaze reports no tempo or the firmware has no tempo tracking.
+        """
+        if savedStatistics is None: savedStatistics = self.getStatistics()
+        return savedStatistics.get('beat')
+
     # --- GLOBAL functions: CONTROLS (available on all tabs):
 
     def setBrightnessSlider(self, brightness: float, *, saveToFlash: bool = False):
@@ -1141,6 +1220,18 @@ class Pixelblaze:
             saveToFlash (bool, optional): If True, the setting is stored in Flash memory; otherwise the value reverts on a reboot. Defaults to False.
         """
         self.wsSendJson({"brightness": self._clamp(brightness, 0, 1), "save": saveToFlash}, expectedResponse=None)
+
+    def setPower(self, powerOn: bool):
+        """Turns the output on or off, like the power button in the webUI (v4 firmware).
+
+        The power state is never saved; it is always on after a reboot. Turning on may raise a brightness
+        of zero to a minimum level, and may override the auto-off schedule until its next transition. The
+        Pixelblaze answers with a frame carrying brightness, power and brightnessOverride.
+
+        Args:
+            powerOn (bool): True for on, False for off.
+        """
+        self.wsSendJson({"power": 1 if powerOn else 0}, expectedResponse=None)
 
     # --- GLOBAL functions: CONTROLS: helper functions:
     """The Pixelblaze API has functions to 'set' individual property values, 
@@ -1159,6 +1250,20 @@ class Pixelblaze:
         """
         if configSettings is None: configSettings = self.getConfigSettings()
         return configSettings.get('brightness')
+
+    def getPower(self, configSettings: dict = None) -> bool:
+        """Returns whether the output is on.
+
+        Args:
+            configSettings (dict, optional): If provided, extracts the value from the results of a previous call to `getConfigSettings`; otherwise, fetches the configSettings from the Pixelblaze anew. Defaults to None.
+
+        Returns:
+            bool: True if the output is on. Firmware that has no power state reports a nonzero brightness as on.
+        """
+        if configSettings is None: configSettings = self.getConfigSettings()
+        power = configSettings.get('power')
+        if power is None: power = configSettings.get('brightness', 0) != 0
+        return bool(power)
 
     # --- PATTERNS tab: SEQUENCER section
 
@@ -1251,7 +1356,16 @@ class Pixelblaze:
             nMillis (int): The number of milliseconds to play each pattern.
             saveToFlash (bool, optional): If True, the setting is stored in Flash memory; otherwise the value reverts on a reboot. Defaults to False.
         """
-        self.wsSendJson({"sequenceTimer": nMillis, "save": saveToFlash}, expectedResponse=None)
+        self.wsSendJson({"sequenceTimer": nMillis / 1000, "save": saveToFlash}, expectedResponse=None)
+
+    def setTransitionDuration(self, nMillis: int, *, saveToFlash: bool = False):
+        """Sets the transition duration between patterns, whatever moved the sequencer on (v3 and later). The webUI labels it "Seconds of crossfade between patterns".
+
+        Args:
+            nMillis (int): The transition duration in milliseconds.
+            saveToFlash (bool, optional): If True, the setting is stored in Flash memory; otherwise the value reverts on a reboot. Defaults to False.
+        """
+        self.wsSendJson({"transitionDuration": nMillis / 1000, "save": saveToFlash}, expectedResponse=None)
 
     # --- PATTERNS tab: SEQUENCER section: helper functions:
     """The Pixelblaze API has functions to 'set' individual property values, 
@@ -1263,13 +1377,25 @@ class Pixelblaze:
         """Gets the time the Pixelblaze's sequencer will run each pattern before switching to the next.
 
         Args:
-            configSequencer (dict, optional): If provided, extracts the value from the results of a previous call to `getConfigSequencer`; otherwise, fetches the configSequencer from the Pixelblaze anew. Defaults to None.
+            configSequencer (dict, optional): If provided, extracts the value from the results of a previous call to `getConfigSettings`; otherwise, fetches the configSettings from the Pixelblaze anew. Defaults to None.
 
         Returns:
             int: The number of milliseconds to play each pattern.
         """
-        if configSequencer is None: configSequencer = self.getConfigSequencer()
-        return configSequencer.get("ms")
+        if configSequencer is None: configSequencer = self.getConfigSettings()
+        return Pixelblaze._secondsToMillis(configSequencer.get("sequenceTimer"))
+
+    def getTransitionDuration(self, configSettings: dict = None) -> int:
+        """Gets the transition duration between patterns (v3 and later).
+
+        Args:
+            configSettings (dict, optional): If provided, extracts the value from the results of a previous call to `getConfigSettings`; otherwise, fetches the configSettings from the Pixelblaze anew. Defaults to None.
+
+        Returns:
+            int: The transition duration in milliseconds, or None on firmware without the setting.
+        """
+        if configSettings is None: configSettings = self.getConfigSettings()
+        return Pixelblaze._secondsToMillis(configSettings.get('transitionDuration'))
 
     # --- PATTERNS tab: SEQUENCER section: PLAYLIST mode
 
@@ -1311,6 +1437,15 @@ class Pixelblaze:
         """
         playlistContents.get('playlist').get('items').append({'id': patternId, 'ms': duration})
         return playlistContents
+
+    def setPlaylistPosition(self, position: int):
+        """Plays the playlist item at the given index, as clicking it in the webUI does. The Pixelblaze has no "previous" command; the webUI steps back by sending the previous index.
+
+        Args:
+            position (int): The zero-based index of the playlist item to play.
+        """
+        self.latestSequencer = None
+        self.wsSendJson({"playlist": {"position": position}}, expectedResponse=None)
 
     # --- PATTERNS tab: SAVED PATTERNS section
 
@@ -1381,7 +1516,7 @@ class Pixelblaze:
         """
         # Request the pattern elements from the Pixelblaze and combine them into an EPE.
         epe = {
-            'name': self.getPatternList(refresh=True).get(patternId, "Unknown Pattern"),
+            'name': self.getPatternList(forceRefresh=True).get(patternId, "Unknown Pattern"),
             'id': patternId,
             'sources': json.loads(self.getPatternSourceCode(patternId)),
             'preview': base64.b64encode(self.getPreviewImage(patternId)).decode('UTF-8')
@@ -1405,7 +1540,11 @@ class Pixelblaze:
         Returns:
             bytes: A JPEG image in which each column represents a particular LED and each row represents an iteration of the pattern.
         """
-        return self.wsSendJson({"getPreviewImg": patternId}, expectedResponse=self.messageTypes.previewImage)
+        # An image that an earlier request asked for can still arrive, so wait for the one with this id.
+        image = self.wsSendJson({"getPreviewImg": patternId}, expectedResponse=self.messageTypes.previewImage)
+        while image is not None and self.latestPreviewImageId != patternId:
+            image = self.wsReceive(binaryMessageType=self.messageTypes.previewImage)
+        return image
 
     def getActiveVariables(self) -> dict:
         """Gets the names and values of all variables exported by the current pattern.
@@ -1497,9 +1636,17 @@ class Pixelblaze:
     def compilePattern(self, patternCode: str, allow_cache: bool = False) -> bytes:
         """Compiles pattern sourcecode into a bytecode blob.
 
+        v2/v3 firmware serves version-specific compiler fragments that this method scrapes,
+        evals, and packs into a bytecode blob in Python. v4+ firmware serves a self-contained
+        compiler bundle whose `window.compile` returns the complete payload; that path does no
+        Python-side packing.
+
+        The compiler is downloaded once and kept in memory for as long as this object finds the same
+        firmware version.
+
         Args:
             patternCode (str): The PBscript sourcecode of the pattern.
-            allow_cache (bool): If True, use cached compiler if available. Defaults to False for backwards compatibility.
+            allow_cache (bool): If True, also keep the compiler in a file, so that a later run of the program does not download it again. The file is named for the firmware version. Defaults to False.
 
         Returns:
             bytes: a compiled blob of bytecode, ready to send to the Pixelblaze using `sendPatternToRenderer()`.
@@ -1515,12 +1662,22 @@ class Pixelblaze:
             cache_dir.mkdir(parents=True, exist_ok=True)
             return cache_dir
 
+        # A cache file holds the compiler as the adapters below cut it from the webUI, without the shim.
+        # "<version>.js" is the name that earlier releases use for a file that also holds their shim, and
+        # neither kind of file works with the other release. The different name keeps them apart.
+        def _get_cache_file(version: str):
+            """Get the cache file for a specific version, or None if the version cannot be a file name."""
+            # The version comes from the Pixelblaze, so it names a file only when it has no character
+            # that could lead out of the cache directory.
+            if re.fullmatch(r"[0-9][0-9A-Za-z._-]*", str(version)) is None: return None
+            return _get_compiler_cache_dir() / f"{version}.compiler.js"
+
         def _get_cached_compiler(version: str):
             """Get cached compiler code for a specific version."""
             try:
-                cache_file = _get_compiler_cache_dir() / f"{version}.js"
-                if cache_file.exists():
-                    return cache_file.read_text()
+                cache_file = _get_cache_file(version)
+                if cache_file is not None and cache_file.exists():
+                    return cache_file.read_text(encoding="utf-8") or None  # an empty file is a write that failed
             except Exception:
                 pass
             return None
@@ -1528,8 +1685,8 @@ class Pixelblaze:
         def _cache_compiler(version: str, compiler_code: str):
             """Cache compiler code for future use."""
             try:
-                cache_file = _get_compiler_cache_dir() / f"{version}.js"
-                cache_file.write_text(compiler_code)
+                cache_file = _get_cache_file(version)
+                if cache_file is not None: cache_file.write_text(compiler_code, encoding="utf-8")
             except Exception:
                 pass
 
@@ -1547,6 +1704,111 @@ class Pixelblaze:
                 # Find the compiler.
                 if script.find("window.compile") != -1:
                     return script
+
+        # The entry point called from Python, appended to the compiler scraped from the webUI. v2/v3 compilers
+        # return a program that is packed into bytecode below.
+        legacyShim = """
+            const compilePattern = (src) => {
+                try {
+                    compilerOptions = { predefinedGlobals: predefinedGlobals, extendedOperators: extendedOperators, constants: constants }
+                    program = window.compile(src, compilerOptions);
+
+                    //  Get rid of a few recursive properties that inhibit serialization.
+                    delete program.parent; delete program.breaks; delete program.continues; delete program.placeholders; delete program.placeholder;
+                    program.blocks.forEach(function (v) { delete v.parent; delete v.breaks; delete v.continues; delete v.placeholders; delete v.placeholder; });
+                    program.sourceBits.forEach(function (v) { delete v.short; v.start = {}; v.end = {}; });
+                    program.sourceBits.forEach(function (v) { if (v.loc != null) for (const [key, value] of Object.entries(v.loc.start)) { v.start[key] = value; } });
+                    program.sourceBits.forEach(function (v) { if (v.loc != null) for (const [key, value] of Object.entries(v.loc.end)) { v.end[key] = value; } });
+                    program.sourceBits.forEach(function (v) { delete v.loc; });
+
+                    //  Rearrange a few properties for easier access from Python.
+                    function surfaceList(list) { temp = Object.keys(list).reduce(function (r, k) { return r.concat(list[k]); }, []); return temp; }
+                    program.exports = surfaceList(program.exports);
+                    program.identifiers = surfaceList(program.identifiers);
+                    program.blocks.forEach(function (v) { v.identifiers = surfaceList(v.identifiers); })
+
+                    return { "status": "OK", "program": program }
+                }
+                catch (ex) {
+                    return { "status": ex.description + " at line " + ex.lineNumber.toString() + " column " + ex.column.toString(), "program": {} }
+                }
+            }
+            """
+
+        # v4 compilers return the finished payload. MiniRacer cannot marshal a Uint8Array, so it crosses as a plain int array.
+        v4Shim = """
+            const compilePattern = (src) => {
+                try {
+                    var outcome = window.compile(src);
+                }
+                catch (ex) {
+                    return { "status": String((ex && ex.message) || ex) }
+                }
+                if (outcome && outcome.program) {
+                    return { "status": "OK", "bytes": Array.from(outcome.program.bytes) }
+                }
+                var err = (outcome && outcome.error) || {};
+                var where = err.line === undefined ? "" : " at line " + err.line + " column " + err.column;
+                return { "status": (err.message || "compilation failed") + where }
+            }
+            """
+
+        # V8 as embedded by py_mini_racer omits the Encoding spec globals the v4 bundle relies on;
+        # this UTF-8 shim stands in for them and is a no-op wherever the runtime already has them.
+        v4TextCodecPolyfill = """
+            if (typeof TextEncoder === 'undefined') {
+                globalThis.TextEncoder = function TextEncoder() {};
+                globalThis.TextEncoder.prototype.encode = function (str) {
+                    str = String(str);
+                    var bytes = [];
+                    for (var i = 0; i < str.length; i++) {
+                        var code = str.charCodeAt(i);
+                        if (code < 0x80) {
+                            bytes.push(code);
+                        } else if (code < 0x800) {
+                            bytes.push(0xc0 | (code >> 6), 0x80 | (code & 0x3f));
+                        } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < str.length) {
+                            var next = str.charCodeAt(i + 1);
+                            if (next >= 0xdc00 && next <= 0xdfff) {
+                                var cp = 0x10000 + ((code - 0xd800) << 10) + (next - 0xdc00);
+                                bytes.push(0xf0 | (cp >> 18), 0x80 | ((cp >> 12) & 0x3f),
+                                           0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+                                i++;
+                                continue;
+                            }
+                            bytes.push(0xe0 | (code >> 12), 0x80 | ((code >> 6) & 0x3f), 0x80 | (code & 0x3f));
+                        } else {
+                            bytes.push(0xe0 | (code >> 12), 0x80 | ((code >> 6) & 0x3f), 0x80 | (code & 0x3f));
+                        }
+                    }
+                    return new Uint8Array(bytes);
+                };
+            }
+            if (typeof TextDecoder === 'undefined') {
+                globalThis.TextDecoder = function TextDecoder() {};
+                globalThis.TextDecoder.prototype.decode = function (buf) {
+                    var bytes = buf instanceof Uint8Array ? buf : new Uint8Array(buf ? (buf.buffer || buf) : []);
+                    var out = '';
+                    var i = 0;
+                    while (i < bytes.length) {
+                        var b = bytes[i++];
+                        if (b < 0x80) {
+                            out += String.fromCharCode(b);
+                        } else if (b >= 0xc0 && b < 0xe0) {
+                            out += String.fromCharCode(((b & 0x1f) << 6) | (bytes[i++] & 0x3f));
+                        } else if (b >= 0xe0 && b < 0xf0) {
+                            out += String.fromCharCode(((b & 0x0f) << 12) | ((bytes[i++] & 0x3f) << 6) | (bytes[i++] & 0x3f));
+                        } else {
+                            var cp = ((b & 0x07) << 18) | ((bytes[i++] & 0x3f) << 12) |
+                                     ((bytes[i++] & 0x3f) << 6) | (bytes[i++] & 0x3f);
+                            cp -= 0x10000;
+                            out += String.fromCharCode(0xd800 + (cp >> 10), 0xdc00 + (cp & 0x3ff));
+                        }
+                    }
+                    return out;
+                };
+            }
+            """
 
         def v2Adapter(webUI: str):
             # Extract the model-dependent constants from the webUI.
@@ -1587,27 +1849,44 @@ class Pixelblaze:
             components["compiler"] = extractCompiler(webUI) + ";"
             return components
 
+        def v4Adapter(webUI: str):
+            # v4 serves one self-contained compiler bundle in a <script id="compiler"> block.
+            components = {}
+            components["hardwareVariant"] = ""
+            components["extendedOperators"] = ""
+            components["constants"] = ""
+            marker = '<script id="compiler">'
+            start = webUI.find(marker)
+            if start == -1:
+                raise ValueError("Compilation error: the served page has no <script id=\"compiler\"> block.")
+            start += len(marker)
+            components["compiler"] = webUI[start:webUI.index("</script>", start)]
+            return components
+
         # Determine which adapter to use based on the firmware version.
-        def getAdapter(version: float):
+        def getAdapter(version: tuple):
             # print("Version is: ", version)
-            if version < 3.0:
+            if version >= (4, 0):
+                return v4Adapter
+            elif version < (3, 0):
                 # print("Using v2Adapter")
                 return v2Adapter
-            elif version <= 3.20:
+            elif version <= (3, 20):
                 # print("Using v3AdapterV1")
                 return v3AdapterV1
-            elif version <= 3.4:
+            elif version <= (3, 40):
                 # print("Using v3AdapterV2")
                 return v3AdapterV2
             else:
                 # print("Using v3AdapterV3")
                 return v3AdapterV3
 
-        # Try to get compiler from cache first if allowed
+        # The compiler is kept in memory. The file cache is for a program that runs for a short time, such
+        # as a command line tool, and is used only when the caller allows it.
         version = self.getVersion()
-        compiler = None
-        if allow_cache:
-            compiler = _get_cached_compiler(version)
+        compiler = self.latestCompiler[1] if self.latestCompiler[0] == version else None
+        cached = _get_cached_compiler(version) if allow_cache else None
+        if compiler is None: compiler = cached
 
         if compiler is None:
             # Download the webUI from the Pixelblaze and extract the pieces we need for compilation.
@@ -1616,50 +1895,26 @@ class Pixelblaze:
             # print(webUI.encode('utf-8-sig'))
             # quit(0)
             # DEBUG BLOCK -- REMOVE BEFORE COMMITTING
-            components = getAdapter(float(version))(webUI)
+            components = getAdapter(self._versionMajorMinor())(webUI)
             # print("Hardware Variant: ", components["hardwareVariant"].encode('utf-8-sig'))
             # print("Constants: ", components["constants"].encode('utf-8'))
             # print("Extended Operators: ", components["extendedOperators"].encode('utf-8'))
             # print("Compiler: ", components["compiler"].encode('utf-8-sig'))
 
-            # Build up the compilation environment from bits and pieces.
-            compiler = 'window = {};\nvar predefinedGlobals = ["pixelCount"];\n' + components["hardwareVariant"] + '\n' + \
-                       components["constants"] + '\n' + components["extendedOperators"] + '\n' + components[
-                           "compiler"] + '\n' + """
-            const compilePattern = (src) => {
-                try {
-                    compilerOptions = { predefinedGlobals: predefinedGlobals, extendedOperators: extendedOperators, constants: constants }
-                    program = window.compile(src, compilerOptions);
+            # Build up the compiler from bits and pieces. The shim is not one of them, so that a cached
+            # compiler does not keep the shim of the release that cached it.
+            compiler = components["hardwareVariant"] + '\n' + components["constants"] + '\n' + \
+                       components["extendedOperators"] + '\n' + components["compiler"]
 
-                    //  Get rid of a few recursive properties that inhibit serialization.
-                    delete program.parent; delete program.breaks; delete program.continues; delete program.placeholders; delete program.placeholder;
-                    program.blocks.forEach(function (v) { delete v.parent; delete v.breaks; delete v.continues; delete v.placeholders; delete v.placeholder; });
-                    program.sourceBits.forEach(function (v) { delete v.short; v.start = {}; v.end = {}; });
-                    program.sourceBits.forEach(function (v) { if (v.loc != null) for (const [key, value] of Object.entries(v.loc.start)) { v.start[key] = value; } });
-                    program.sourceBits.forEach(function (v) { if (v.loc != null) for (const [key, value] of Object.entries(v.loc.end)) { v.end[key] = value; } });
-                    program.sourceBits.forEach(function (v) { delete v.loc; });
-
-                    //  Rearrange a few properties for easier access from Python.
-                    function surfaceList(list) { temp = Object.keys(list).reduce(function (r, k) { return r.concat(list[k]); }, []); return temp; }
-                    program.exports = surfaceList(program.exports);
-                    program.identifiers = surfaceList(program.identifiers);
-                    program.blocks.forEach(function (v) { v.identifiers = surfaceList(v.identifiers); })
-
-                    return { "status": "OK", "program": program }
-                }
-                catch (ex) {
-                    return { "status": ex.description + " at line " + ex.lineNumber.toString() + " column " + ex.column.toString(), "program": {} }
-                }
-            }
-            """
-
-            # Cache the compiler for future use if caching is enabled
-            if allow_cache:
-                _cache_compiler(version, compiler)
-
-        # Load the compiler into the interpreter.
+        # Load the compiler into the interpreter, between the parts that belong to this library.
+        polyfill, shim = (v4TextCodecPolyfill, v4Shim) if self.getVersionMajor() >= 4 else ("", legacyShim)
         ctx = MiniRacer()
-        ctx.eval(compiler)
+        ctx.eval('window = {};\nvar predefinedGlobals = ["pixelCount"];\n' + polyfill + '\n' + compiler + '\n' + shim)
+
+        # Cache the compiler for future use, now that it has loaded. The file is written only if caching is enabled.
+        self.latestCompiler = (version, compiler)
+        if allow_cache and cached is None:
+            _cache_compiler(version, compiler)
 
         # Use the interpreter to run the compiler to convert the sourcecode into the bytecode.
         # set up MiniRacer to give detailed error messages
@@ -1667,6 +1922,9 @@ class Pixelblaze:
         result = ctx.call("compilePattern", patternCode)
         if result["status"] != "OK":
             raise ValueError(f'Compilation error: {result["status"]}')
+
+        # A v4 compiler returns the finished payload.
+        if "bytes" in result: return bytes(result["bytes"])
 
         # Build the results into a bytecode packet.
         program = result["program"]
@@ -1696,7 +1954,10 @@ class Pixelblaze:
         # Return the completed bytecode blob.
         return bytecode
 
+    # --- EDIT tab: pattern id and encoding helpers
+
     _pattern_id_chars = "23456789ABCDEFGHJKLMNPQRSTWXYZabcdefghijkmnopqrstuvwxyz"
+
     def makeId(self):
         # build a 17-character ID consisting of characters from the list above
         return ''.join(random.choice(Pixelblaze._pattern_id_chars) for _ in range(17))
@@ -1743,7 +2004,7 @@ class Pixelblaze:
             expectedResponse="ack")
         self.wsSendBinary(self.messageTypes.putByteCode, bytecode, expectedResponse="ack")
         time.sleep(0.25)
-        self.wsSendJson({"setControls": controls})
+        self.wsSendJson({"setControls": controls}, expectedResponse="ack")
         self.wsSendJson({"pause": False}, expectedResponse="ack")
         time.sleep(0.25)
 
@@ -1765,7 +2026,8 @@ class Pixelblaze:
             name=name,
             previewImage=previewImage,
             byteCode=byteCode,
-            sourceCode=sourceCode
+            sourceCode=sourceCode,
+            version=self.getProgramFileVersion()
         )
 
         pbp.toPixelblaze(self)
@@ -1797,10 +2059,13 @@ class Pixelblaze:
             bool: True if the function text was successfully saved; otherwise False.
         """
         mapData = self.createMapData(mapCoordinates)
-        mapFunction = str(mapCoordinates)
-        self.putFile('/pixelmap.txt', mapFunction)
+        # The Mapper tab reads the text as JSON, so numpy values are written as plain numbers. A zero-length
+        # upload leaves no file on the Pixelblaze, so an empty map is saved as a space.
+        mapFunction = json.dumps(mapCoordinates, default=lambda value: value.tolist()) if len(mapCoordinates) > 0 else " "
+        result = self.putFile('/pixelmap.txt', mapFunction)
         self.putFile('/pixelmap.dat', mapData)
-        return self.setMapData(mapData)
+        self.setMapData(mapData)
+        return result
 
     def setMapFunction(self, mapFunction: str) -> bool:
         """Sets the mapFunction text used to populate the Mapper tab in the Pixelblaze UI.
@@ -1814,45 +2079,78 @@ class Pixelblaze:
         Returns:
             bool: True if the function text was successfully saved; otherwise False.
         """
-        # Call the mapping function and get the pixelmap.
-        mapCoordinates = MiniRacer().call(mapFunction, self.getPixelCount())
-        mapData = self.createMapData(mapCoordinates)
-        self.putFile('/pixelmap.txt', mapFunction)
+        # Call the mapping function and get the pixelmap. The text is assigned to a variable first, as the Mapper tab
+        # does, so it can be an arrow function and can end with a semicolon or a comment.
+        configSettings = self.getConfigSettings()
+        ctx = MiniRacer()
+        ctx.eval("var map = " + mapFunction + "\n;")
+        mapCoordinates = ctx.call("map", self.getPixelCount(configSettings))
+        mapData = self.createMapData(mapCoordinates, mapperFit=self.getMapperFit(configSettings) or self.mapperFits.Fill)
+        result = self.putFile('/pixelmap.txt', mapFunction)
         self.putFile('/pixelmap.dat', mapData)
-        return self.setMapData(mapData)
+        self.setMapData(mapData)
+        return result
 
-    def createMapData(self, mapCoordinates: list) -> bytes:
+    class mapperFits(IntEnum):
+        """How the Mapper tab scales a map: Fill stretches each dimension on its own to fill the world; Contain keeps the map's proportions and centers it, sized to its largest dimension."""
+        Fill = 0
+        Contain = 1
+
+    def createMapData(self, mapCoordinates: list, *, mapperFit: mapperFits = None) -> bytes:
         """Returns binary mapData based on a list of coordinates.
 
+        The coordinates are scaled the same way the Mapper tab of the Pixelblaze webUI scales them.
+
         Args:
-            mapCoordinates (list): A list-of-lists containing the map coordinates
+            mapCoordinates (list): A list-of-lists containing the map coordinates. A list of numbers is a 1D map.
+            mapperFit (mapperFits, optional): How to scale the map. Defaults to None, which uses the fit selected on the Mapper tab.
 
         Returns:
             bytes: The binary mapData generated by this function
         """
-        numPixels = len(mapCoordinates)
-        numDimensions = len(mapCoordinates[0])
+        # The Pixelblaze stores the map already scaled, so the fit has to be applied here.
+        if mapperFit is None: mapperFit = self.getMapperFit()
+
+        # A bare number is a point in a 1D map.
+        points = []
+        for point in mapCoordinates:
+            try:
+                points.append(list(point))
+            except TypeError:
+                points.append([point])
+        numPixels = len(points)
+        numDimensions = max((len(point) for point in points), default=0)
 
         # Normalize the pixelmap coordinates.
-        maxValue = [sys.float_info.min, sys.float_info.min, sys.float_info.min]
-        minValue = [sys.float_info.max, sys.float_info.max, sys.float_info.max]
-        for pixel in range(numPixels):
-            for dimension in range(numDimensions):
-                maxValue[dimension] = max(maxValue[dimension], mapCoordinates[pixel][dimension])
-                minValue[dimension] = min(minValue[dimension], mapCoordinates[pixel][dimension])
+        maxValue = []
+        minValue = []
+        largestSize = 0
+        for dimension in range(numDimensions):
+            values = [point[dimension] for point in points if len(point) > dimension]
+            maxValue.append(max(values))
+            minValue.append(min(values))
+            largestSize = max(largestSize, maxValue[dimension] - minValue[dimension])
 
         # Build a mapData structure for consumption by the Pixelblaze.
-        formatVersion = self.getVersionMajor() - 1  # v3 uses version 2; v2 uses version 1
+        formatVersion = 2 if self.getVersionMajor() >= 3 else 1  # v3 and later use version 2; v2 uses version 1
         maxInt = pow(2, 8 * formatVersion) - 1
         mapData = int.to_bytes(formatVersion, 4, 'little')
         mapData += int.to_bytes(numDimensions, 4, 'little')
         mapData += int.to_bytes(numPixels * numDimensions * formatVersion, 4, 'little')
         for pixel in range(numPixels):
             for dimension in range(numDimensions):
-                # Rescale the elements appropriately.
-                value = int(maxInt * ((mapCoordinates[pixel][dimension] - minValue[dimension]) / (
-                            maxValue[dimension] - minValue[dimension])))
-                mapData += int.to_bytes(value, int(formatVersion), 'little', signed=False)
+                if len(points[pixel]) > dimension:
+                    # Rescale the elements appropriately. A dimension with no range is centered.
+                    size = maxValue[dimension] - minValue[dimension]
+                    value = 0.5 if size == 0 else (points[pixel][dimension] - minValue[dimension]) / size
+                    if mapperFit == self.mapperFits.Contain:
+                        # Maintain the aspect ratio, and center by adding half the difference.
+                        ratio = size / largestSize if largestSize != 0 else 0
+                        value = value * ratio + (1 - ratio) / 2
+                    value = int(maxInt * value + 0.5)
+                else:
+                    value = 0  # a point with fewer coordinates than the map has dimensions
+                mapData += int.to_bytes(value, formatVersion, 'little', signed=False)
         return mapData
 
     def getMapData(self) -> bytes:
@@ -1878,11 +2176,14 @@ class Pixelblaze:
     def getMapCoordinates(self, mapData: bytes = None) -> list:
         """Gets a unit-normalized representation of the pixelMap as an array (1D/2D/3D) of arrays.
 
+        The map does not have to match the pixelCount. As on the Pixelblaze, points beyond the pixelCount are ignored, and a pixel
+        beyond the end of the map is spaced by its index in the first dimension and centered in the others.
+
         Args:
             mapData (bytes, optional): A blob of mapData as returned from getMapData(); if omitted, the mapData will be fetched from the Pixelblaze anew.
 
         Returns:
-            list: A list containing one to three lists of floats, representing the X, Y and Z world coordinates (range 0..1) for each pixel.
+            list: A list containing one list of floats for each dimension of the map (usually one to three, for X, Y and Z), representing the world coordinates (range 0..1) for each pixel.
         """
         # Get the pixelCount because we'll need it for one thing or another.
         pixelCount = self.getPixelCount()
@@ -1890,31 +2191,32 @@ class Pixelblaze:
         # If no mapData was provided, fetch it from the Pixelblaze.
         if mapData is None: mapData = self.getMapData()
 
-        # If no map has been defined, generate and return a 1D map with the pixels spaced at regular intervals.
-        if mapData is None:
-            return [list((pixel / (pixelCount - 1)) for pixel in range(pixelCount))]
-
-        # Parse the mapData to build the worldMap.
+        # Parse the mapData header. A map that was saved empty is a header with no dimensions and no data.
         headerSize = 3 * 4  # first 3 longwords are the header.
-        offsets = struct.unpack('<3I', mapData[:headerSize])
+        offsets = (0, 0, 0) if mapData is None else struct.unpack('<3I', mapData[:headerSize])
         fileVersion = offsets[0]
         numDimensions = offsets[1]
         dataSize = offsets[2]
-        wordSize = fileVersion * 1  # v1 uses uint8, v2 uses uint16
-        numElements = dataSize // wordSize // numDimensions
-        # If the number of elements in the worldMap doesn't match the pixelCount, it's stale and needs to be refreshed.
-        if (numElements != pixelCount):
-            raise ValueError("Map does not match pixelCount; re-save map and try again.")
+
+        # If no map has been defined, generate and return a 1D map with the pixels spaced at regular intervals.
+        if numDimensions == 0 or dataSize == 0:
+            return [list((pixel / max(pixelCount - 1, 1)) for pixel in range(pixelCount))]
 
         # Read in the list of 8- or 16-bit coordinates
-        worldMap = []
+        wordSize = fileVersion * 1  # v1 uses uint8, v2 uses uint16
+        worldMap = [[] for dimension in range(numDimensions)]
         exponent = pow(2, 8 * wordSize)
         format = f"<{numDimensions}{'BH'[wordSize - 1]}"
         for tuple in struct.iter_unpack(format, mapData[headerSize:]):
+            if len(worldMap[0]) >= pixelCount: break
             for dimension in range(numDimensions):
                 value = tuple[dimension] / (exponent - 1)
-                if len(worldMap) < dimension + 1: worldMap.append([])
                 worldMap[dimension].append(value)
+
+        # The Pixelblaze gives a pixel beyond the end of the map a position from its index.
+        for pixel in range(len(worldMap[0]), pixelCount):
+            for dimension in range(numDimensions):
+                worldMap[dimension].append(pixel / pixelCount if dimension == 0 else 0.5)
 
         # Return the resulting worldMap.
         return worldMap
@@ -1956,6 +2258,175 @@ class Pixelblaze:
         # Return the resulting map.
         return offsetMap
 
+    # --- MAPPER tab: Pixelmap settings: helper functions:
+    """The Pixelblaze API has functions to 'set' individual property values,
+    but can only 'get' property values as part of a JSON dictionary containing all the settings
+    on a particular UI page. These functions will extract the property value from a
+    previously-fetched dictionary, if provided; otherwise they will fetch the settings anew."""
+
+    def getMapperFit(self, configSettings: dict = None) -> mapperFits:
+        """Gets the fit selected on the Mapper tab, which `createMapData` uses to scale a map.
+
+        Args:
+            configSettings (dict, optional): If provided, extracts the value from the results of a previous call to `getConfigSettings`; otherwise, fetches the configSettings from the Pixelblaze anew. Defaults to None.
+
+        Returns:
+            mapperFits: The fit, or None on firmware without the setting.
+        """
+        if configSettings is None: configSettings = self.getConfigSettings()
+        mapperFit = configSettings.get('mapperFit')
+        return None if mapperFit is None else self.mapperFits(mapperFit)
+
+    # --- PALETTES tab (v4 only)
+
+    def setPaletteTimer(self, nMillis: int, *, saveToFlash: bool = False):
+        """Sets the palette cycle interval: how long each palette holds while the override cycles (v4 firmware). The Pixelblaze clamps it to 0.5 to 600 seconds.
+
+        Args:
+            nMillis (int): The palette cycle interval in milliseconds.
+            saveToFlash (bool, optional): If True, the setting is stored in Flash memory; otherwise the value reverts on a reboot. Defaults to False.
+        """
+        self.wsSendJson({"paletteTimer": nMillis / 1000, "save": saveToFlash}, expectedResponse=None)
+
+    def setPaletteBlendTime(self, nMillis: int, *, saveToFlash: bool = False):
+        """Sets the palette blend duration: how long a palette change takes to crossfade (v4 firmware). 0 snaps instantly. The Pixelblaze clamps it to 0 to 5000 ms.
+
+        Args:
+            nMillis (int): The palette blend duration in milliseconds.
+            saveToFlash (bool, optional): If True, the setting is stored in Flash memory; otherwise the value reverts on a reboot. Defaults to False.
+        """
+        self.wsSendJson({"paletteBlendMs": nMillis, "save": saveToFlash}, expectedResponse=None)
+
+    # --- PALETTES tab (v4 only): helper functions:
+    """The Pixelblaze API has functions to 'set' individual property values,
+    but can only 'get' property values as part of a JSON dictionary containing all the settings
+    on a particular UI page. These functions will extract the property value from a
+    previously-fetched dictionary, if provided; otherwise they will fetch the settings anew."""
+
+    def getPaletteTimer(self, configSettings: dict = None) -> int:
+        """Gets the palette cycle interval (v4 firmware).
+
+        Args:
+            configSettings (dict, optional): If provided, extracts the value from the results of a previous call to `getConfigSettings`; otherwise, fetches the configSettings from the Pixelblaze anew. Defaults to None.
+
+        Returns:
+            int: The palette cycle interval in milliseconds, or None on firmware without palettes.
+        """
+        if configSettings is None: configSettings = self.getConfigSettings()
+        return Pixelblaze._secondsToMillis(configSettings.get('paletteTimer'))
+
+    def getPaletteBlendTime(self, configSettings: dict = None) -> int:
+        """Gets the palette blend duration (v4 firmware).
+
+        Args:
+            configSettings (dict, optional): If provided, extracts the value from the results of a previous call to `getConfigSettings`; otherwise, fetches the configSettings from the Pixelblaze anew. Defaults to None.
+
+        Returns:
+            int: The palette blend duration in milliseconds, or None on firmware without palettes.
+        """
+        if configSettings is None: configSettings = self.getConfigSettings()
+        return configSettings.get('paletteBlendMs')
+
+    # --- CONTROLS tab (v4 only): OSC and DMX settings
+
+    def setOscPort(self, port: int, *, saveToFlash: bool = False):
+        """Sets the OSC port: the UDP port an OSC controller sends to (v4 firmware). 0 turns the OSC server off.
+
+        Args:
+            port (int): The UDP port, or 0 to turn the OSC server off.
+            saveToFlash (bool, optional): If True, the setting is stored in Flash memory; otherwise the value reverts on a reboot. Defaults to False.
+        """
+        self.wsSendJson({"oscPort": port, "save": saveToFlash}, expectedResponse=None)
+
+    class dmxProtocols(IntEnum):
+        Off = 0
+        ArtNet = 1
+        E131 = 2
+
+    class dmxPersonalities(IntEnum):
+        eightBit = 1
+        sixteenBit = 2
+
+    def setDmxConfig(self, *, protocol: dmxProtocols = None, universe: int = None, startChannel: int = None,
+                     timeoutMillis: int = None, personality: dmxPersonalities = None, saveToFlash: bool = False):
+        """Sets the DMX settings (v4 firmware). Only the arguments given are changed.
+
+        Args:
+            protocol (dmxProtocols, optional): Off, Art-Net or E1.31.
+            universe (int, optional): The universe (for Art-Net, the 15-bit port address). E1.31 has no universe 0.
+            startChannel (int, optional): The start channel.
+            timeoutMillis (int, optional): The timeout in milliseconds.
+            personality (dmxPersonalities, optional): 8 bit or 16 bit.
+            saveToFlash (bool, optional): If True, the setting is stored in Flash memory; otherwise the value reverts on a reboot. Defaults to False.
+        """
+        command = {"dmxProtocol": protocol, "dmxUniverse": universe, "dmxStartChannel": startChannel,
+                   "dmxTimeout": timeoutMillis, "dmxPersonality": personality}
+        command = {key: value for key, value in command.items() if value is not None}
+        command["save"] = saveToFlash
+        self.wsSendJson(command, expectedResponse=None)
+
+    # --- CONTROLS tab (v4 only): OSC and DMX settings: helper functions:
+    """The Pixelblaze API has functions to 'set' individual property values,
+    but can only 'get' property values as part of a JSON dictionary containing all the settings
+    on a particular UI page. These functions will extract the property value from a
+    previously-fetched dictionary, if provided; otherwise they will fetch the settings anew."""
+
+    def getOscPort(self, configSettings: dict = None) -> int:
+        """Gets the OSC port (v4 firmware).
+
+        Args:
+            configSettings (dict, optional): If provided, extracts the value from the results of a previous call to `getConfigSettings`; otherwise, fetches the configSettings from the Pixelblaze anew. Defaults to None.
+
+        Returns:
+            int: The UDP port, 0 when the OSC server is off, or None on firmware without OSC.
+        """
+        if configSettings is None: configSettings = self.getConfigSettings()
+        return configSettings.get('oscPort')
+
+    def getDmxConfig(self, configSettings: dict = None) -> dict:
+        """Gets the DMX settings (v4 firmware).
+
+        Args:
+            configSettings (dict, optional): If provided, extracts the value from the results of a previous call to `getConfigSettings`; otherwise, fetches the configSettings from the Pixelblaze anew. Defaults to None.
+
+        Returns:
+            dict: The keys "protocol", "universe", "startChannel", "timeoutMillis" and "personality", as the Pixelblaze reports them, each None on firmware without DMX.
+        """
+        if configSettings is None: configSettings = self.getConfigSettings()
+        return {"protocol": configSettings.get('dmxProtocol'), "universe": configSettings.get('dmxUniverse'),
+                "startChannel": configSettings.get('dmxStartChannel'), "timeoutMillis": configSettings.get('dmxTimeout'),
+                "personality": configSettings.get('dmxPersonality')}
+
+    # --- CONTROLS tab (v4 only): status requests
+
+    def _requestStatus(self, command: str, replyKey: str) -> dict:
+        response = self.wsSendJson({command: True}, expectedResponse=replyKey)
+        return None if response is None else json.loads(response)
+
+    def getRemoteStatus(self) -> dict:
+        """Returns the status of the remotes, as shown on the Controls tab (v4 firmware).
+
+        Returns:
+            dict: The reply, with the status under "remoteStatus", or None if the Pixelblaze did not reply before the timeout.
+        """
+        return self._requestStatus("getRemoteStatus", "remoteStatus")
+
+    def getInputStatus(self) -> dict:
+        """Returns the status of the hardware inputs such as the button, as shown on the Controls tab (v4 firmware).
+
+        Returns:
+            dict: The reply, with the status under "inputStatus", or None if the Pixelblaze did not reply before the timeout.
+        """
+        return self._requestStatus("getInputStatus", "inputStatus")
+
+    def getDmxStatus(self) -> dict:
+        """Returns the DMX receiver status, as shown on the Controls tab (v4 firmware).
+
+        Returns:
+            dict: The reply, with the status under "dmxStatus", or None if the Pixelblaze did not reply before the timeout. With no DMX protocol on, the status has "active" False.
+        """
+        return self._requestStatus("getDmxStatus", "dmxStatus")
+
     # --- SETTINGS menu
 
     def getConfigSettings(self) -> dict:
@@ -1964,31 +2435,33 @@ class Pixelblaze:
         Returns:
             dict: A dictionary containing the configuration settings, with settingName as the key and settingValue as the value.
         """
-        # In response to this command, the Pixelblaze actually returns three separate messages representing the
-        # configuration of the Settings page, the configuration of the Sequencer and the configuration of the outputExpander (if it exists).
-        # The Settings configuration is a JSON message and always comes first; the Sequencer configuration (a JSON message)
-        # and the OutputExpander configuration (a binary message) can come in either order so we have to be flexible in what we accept.
+        # getConfig replies with several messages: the settings JSON, activeProgram, and the config files
+        # the firmware has (the output expander file, and on v4 the sensor, remotes, routes, inputs and
+        # palette files). The order depends on the firmware, and optional files are skipped. The settings
+        # JSON and activeProgram are always sent, activeProgram after the settings, so the reply is taken
+        # as complete at the first activeProgram that arrives after the settings JSON. The later chunks of
+        # a long config file can follow it, and _dispatchFrame assembles them whenever they arrive. An
+        # activeProgram received before the settings JSON is an unsolicited one sent ahead of the getConfig
+        # reply and does not count.
         self.latestSequencer = None  # clear cache to force refresh
         self.latestExpander = None  # clear cache to force refresh
 
-        # First the config packet.
+        # First the settings JSON. The settings block travels whole and nothing the Pixelblaze sends
+        # unprompted carries pixelCount, so that key identifies it (the webUI uses the same rule).
         settings = {}
         while True:
             self.wsSendJson({"getConfig": True}, expectedResponse=None)
-            response = self.wsReceive(binaryMessageType=None)
-            if not response is None:
+            response = self.wsReceive(textKeys={"pixelCount"})
+            if response is not None:
                 settings = json.loads(response)
                 break
+        self.latestVersion = settings.get('ver', self.latestVersion)
 
-        # Now the others, in any order.
-        while True:
-            ignored = self.wsReceive(binaryMessageType=self.messageTypes.specialConfig)
-            # If we've got both packets, exit the loop.
-            if (not self.latestSequencer is None) and (not self.latestExpander is None): break
-            # If we timed out waiting for an expanderConfig, there mustn't be one configured so give up.
-            if self.latestSequencer is not None and ignored is None: break
+        # Now the rest, until the activeProgram that ends the reply (or a timeout).
+        self.latestSequencer = None
+        while self.latestSequencer is None:
+            if self.wsReceive(binaryMessageType=self.messageTypes.specialConfig) is None: break
 
-        # Now that we've got them all, return the settings.
         return settings
 
     def getConfigSequencer(self) -> dict:
@@ -1997,10 +2470,10 @@ class Pixelblaze:
         Returns:
             dict: The sequencer configuration as a dictionary, with settingName as the key and settingValue as the value.
         """
+        # getConfigSettings gives up on the sequencer state after a timeout, so ask again until it arrives.
         self.latestSequencer = None
-        while True:
-            if self.latestSequencer is None: ignored = self.getConfigSettings()
-            return json.loads(self.latestSequencer)
+        while self.latestSequencer is None: ignored = self.getConfigSettings()
+        return json.loads(self.latestSequencer)
 
     def getConfigExpander(self) -> dict:
         """Retrieves the OutputExpander configuration.
@@ -2008,9 +2481,8 @@ class Pixelblaze:
         Returns:
             dict: The OutputExpander configuration as a dictionary, with settingName as the key and settingValue as the value.
         """
-        while True:
-            if not self.latestExpander is None: return self.latestExpander
-            ignored = self.getConfigSettings()
+        if self.latestExpander is None: ignored = self.getConfigSettings()
+        return self.latestExpander if self.latestExpander is not None else {'expanders': []}
 
     def __decodeExpanderData(self, data: bytes) -> dict:
         """An internal function to convert the OutputExpander from its native binary format into a human-readable JSON representation.
@@ -2030,40 +2502,40 @@ class Pixelblaze:
         # Parse the rest of the data.
         binaryData = data[1:]
         binarySize = len(binaryData)
-        if binarySize % 96 != 0:
+        rowSize = 12
+        if binarySize % rowSize != 0:
             return {'expanders': [],
-                    'error': f"expander data has incorrect length (must be a multiple of 96, received {versionNumber})"}
+                    'error': f"expander data has incorrect length (must be a multiple of {rowSize}, received {binarySize})"}
 
         # Convert the file to a human-readable equivalent.
-        rowSize = 12
         boards = {'expanders': []}
         # ledTypes = [ 'notUsed', 'WS2812B', 'drawAll', 'APA102 Data', 'APA102 Clock' ]
         colorOrders = {0x24: 'RGB', 0x18: 'RBG', 0x09: 'BRG', 0x06: 'BGR', 0x21: 'GRB', 0x12: 'GBR', 0xE4: 'RGBW',
                        0xE1: 'GRBW'}
         for row in range(binarySize // rowSize):
-            offsets = struct.unpack('<4B2H4x', binaryData[(row * rowSize):(row + 1) * rowSize])
+            offsets = struct.unpack('<4B2HI', binaryData[(row * rowSize):(row + 1) * rowSize])
             boardAddress = offsets[0] >> 3
             channel = offsets[0] % 8
             ledType = offsets[1]
             numElements = offsets[2]
             colorOrder = offsets[3]
             pixelCount = offsets[4]
-            startIndex = offsets[5:7]
-            dataSpeed = offsets[7:12]
+            startIndex = offsets[5]
+            dataSpeed = offsets[6]
 
             #   boardAddress
             #       channel | type | startIndex | pixelCount | colorOrder | dataSpeed
-            board = row // 8
-            rowNumber = row % 8
-            if rowNumber == 0:  # start a new board
-                boards['expanders'].append({'address': boardAddress, 'rows': {}})
-            boards['expanders'][board]['rows'][rowNumber] = []
+            board = next((b for b in boards['expanders'] if b['address'] == boardAddress), None)
+            if board is None:  # start a new board
+                board = {'address': boardAddress, 'rows': {}}
+                boards['expanders'].append(board)
+            board['rows'][channel] = []
             if ledType == 1 or ledType == 3:
-                boards['expanders'][board]['rows'][rowNumber].append(
+                board['rows'][channel].append(
                     {'channel': channel, 'type': ledType, 'numElements' : numElements, 'startIndex': startIndex,
-                     'count': pixelCount,'options': colorOrders[colorOrder], 'dataSpeed': dataSpeed})
+                     'count': pixelCount,'options': colorOrders.get(colorOrder, colorOrder), 'dataSpeed': dataSpeed})
             else:
-                boards['expanders'][board]['rows'][rowNumber].append({'channel': channel, 'type': ledType})
+                board['rows'][channel].append({'channel': channel, 'type': ledType})
 
         # Return the finished configuration.
         return boards
@@ -2242,6 +2714,12 @@ class Pixelblaze:
         bufferedSK6822 = 4  # v2 synonym for bufferedWS2812
         bufferedNeoPixel = 4  # v2 synonym for bufferedWS2812
         OutputExpander = 5
+        WS2816 = 6
+        NS108 = 7
+        UCS5603 = 8
+        UCS7604 = 9
+        WS2812Alt = 10
+        OutputExpanderSPI = 11  # v4 only
 
     def setLedType(self, ledType: ledTypes, *, dataSpeed: int = None, saveToFlash: bool = False):
         """Defines the type of LEDs connected to the Pixelblaze.
@@ -2259,7 +2737,11 @@ class Pixelblaze:
             if ledType == self.ledTypes.WS2812: dataSpeed = 2250000  # 3500000 for v2
             if ledType == self.ledTypes.WS2801: dataSpeed = 2000000
             if ledType == self.ledTypes.bufferedWS2812: dataSpeed = 3500000
+            if ledType == self.ledTypes.NS108: dataSpeed = 2000000
+            if ledType in [self.ledTypes.WS2816, self.ledTypes.UCS5603, self.ledTypes.UCS7604,
+                           self.ledTypes.WS2812Alt]: dataSpeed = 3500000
             if ledType == self.ledTypes.OutputExpander: dataSpeed = 2000000
+            if ledType == self.ledTypes.OutputExpanderSPI: dataSpeed = 8000000
 
         self.wsSendJson({"ledType": ledType, "dataSpeed": dataSpeed, "save": saveToFlash}, expectedResponse=None)
 
@@ -2368,7 +2850,7 @@ class Pixelblaze:
         if configSettings is None: configSettings = self.getConfigSettings()
         return configSettings.get('colorOrder', None)
 
-    # --- SETTINGS menu (v3 only): CONTROLLER section: POWER SAVING settings
+    # --- SETTINGS menu (v3 and later): CONTROLLER section: POWER SAVING settings
 
     class cpuSpeeds(Enum):
         low = "80"
@@ -2384,9 +2866,9 @@ class Pixelblaze:
             cpuSpeed (cpuSpeeds): The desired CPU speed.
         """
         assert type(cpuSpeed) is self.cpuSpeeds
-        # The "cpuSpeed" setting doesn't exist on v2, so ignore it if not v3.
-        if (self.getConfigSettings().get('ver', '0').startswith('3')):
-            self.wsSendJson({"cpuSpeed": cpuSpeed.value}, expectedResponse=None)
+        # The "cpuSpeed" setting doesn't exist on v2, so ignore it on v2.
+        if self.getVersionMajor() >= 3:
+            self.wsSendJson({"cpuSpeed": int(cpuSpeed.value)}, expectedResponse=None)
 
     def setNetworkPowerSave(self, disableWifi: bool):
         """Enables or disables the WiFi connection on the Pixelblaze, which can significantly reduce power requirements for battery-powered installations.
@@ -2415,7 +2897,7 @@ class Pixelblaze:
         """
         # The "cpuSpeed" setting doesn't exist on v2, so return the default.
         if configSettings is None: configSettings = self.getConfigSettings()
-        return self.cpuSpeeds(configSettings.get('cpuSpeed', 240))
+        return self.cpuSpeeds(str(configSettings.get('cpuSpeed') or 240))
 
     def getNetworkPowerSave(self, configSettings: dict = None) -> bool:
         """Returns whether the "Network Power Saving" mode is enabled (and WiFi is disabled).
@@ -2429,6 +2911,81 @@ class Pixelblaze:
         # The "networkPowerSave" setting doesn't exist on v2, so return the default.
         if configSettings is None: configSettings = self.getConfigSettings()
         return configSettings.get('networkPowerSave', False)
+
+    # --- SETTINGS menu (v3 and later): GROUP SYNC settings
+
+    def setNodeId(self, nodeId: int, *, saveToFlash: bool = False):
+        """Sets the Node ID: an identifier for this controller within its group, readable from pattern code as nodeId() (v3 and later).
+
+        Args:
+            nodeId (int): The Node ID.
+            saveToFlash (bool, optional): If True, the setting is stored in Flash memory; otherwise the value reverts on a reboot. Defaults to False.
+        """
+        self.wsSendJson({"nodeId": nodeId, "save": saveToFlash}, expectedResponse=None)
+
+    def setLeaderId(self, leaderId: int, *, saveToFlash: bool = False):
+        """Sets the group sync mode (v3 and later): Solo / Leader, or follow another controller to run the patterns it runs. Sensor expansion board data is shared along with them.
+
+        Args:
+            leaderId (int): 0 for Solo / Leader, or the id of the controller to follow, as listed by `getPeers`.
+            saveToFlash (bool, optional): If True, the setting is stored in Flash memory; otherwise the value reverts on a reboot. Defaults to False.
+        """
+        self.wsSendJson({"leaderId": leaderId, "save": saveToFlash}, expectedResponse=None)
+
+    def setLeaderGoneTimeout(self, nMillis: int, *, saveToFlash: bool = False):
+        """Sets the leader gone timeout: the silence before a following device assumes the leader is gone and returns to its own patterns (v3 and later). The Pixelblaze will not accept less than 60 seconds.
+
+        Args:
+            nMillis (int): The timeout in milliseconds.
+            saveToFlash (bool, optional): If True, the setting is stored in Flash memory; otherwise the value reverts on a reboot. Defaults to False.
+        """
+        self.wsSendJson({"leaderGoneTimeout": nMillis / 1000, "save": saveToFlash}, expectedResponse=None)
+
+    def refreshPeerDetail(self):
+        """Asks the peers to re-announce themselves instead of waiting out their beacon interval, so the next `getPeers` reply is current (v4 firmware)."""
+        self.wsSendJson({"refreshPeerDetail": True}, expectedResponse=None)
+
+    # --- SETTINGS menu (v3 and later): GROUP SYNC settings: helper functions:
+    """The Pixelblaze API has functions to 'set' individual property values,
+    but can only 'get' property values as part of a JSON dictionary containing all the settings
+    on a particular UI page. These functions will extract the property value from a
+    previously-fetched dictionary, if provided; otherwise they will fetch the settings anew."""
+
+    def getNodeId(self, configSettings: dict = None) -> int:
+        """Gets the Node ID (v3 and later).
+
+        Args:
+            configSettings (dict, optional): If provided, extracts the value from the results of a previous call to `getConfigSettings`; otherwise, fetches the configSettings from the Pixelblaze anew. Defaults to None.
+
+        Returns:
+            int: The Node ID, or None on firmware without group sync.
+        """
+        if configSettings is None: configSettings = self.getConfigSettings()
+        return configSettings.get('nodeId')
+
+    def getLeaderId(self, configSettings: dict = None) -> int:
+        """Gets the group sync mode (v3 and later).
+
+        Args:
+            configSettings (dict, optional): If provided, extracts the value from the results of a previous call to `getConfigSettings`; otherwise, fetches the configSettings from the Pixelblaze anew. Defaults to None.
+
+        Returns:
+            int: 0 for Solo / Leader, the id of the controller being followed, or None on firmware without group sync.
+        """
+        if configSettings is None: configSettings = self.getConfigSettings()
+        return configSettings.get('leaderId')
+
+    def getLeaderGoneTimeout(self, configSettings: dict = None) -> int:
+        """Gets the leader gone timeout (v3 and later).
+
+        Args:
+            configSettings (dict, optional): If provided, extracts the value from the results of a previous call to `getConfigSettings`; otherwise, fetches the configSettings from the Pixelblaze anew. Defaults to None.
+
+        Returns:
+            int: The timeout in milliseconds, or None on firmware without group sync.
+        """
+        if configSettings is None: configSettings = self.getConfigSettings()
+        return Pixelblaze._secondsToMillis(configSettings.get('leaderGoneTimeout'))
 
     # --- SETTINGS menu: Sensor input sources
 
@@ -2629,6 +3186,21 @@ class Pixelblaze:
             print(f"updateProgress: {self.updateStates(state).name}")
             time.sleep(0.5)
         return state
+
+    def getUpdateTarget(self) -> str:
+        """Returns the version an update would install, which the webUI offers as "Update to v...", once an update check has found a newer one (v4 firmware).
+
+        Returns:
+            str: The target version, or None if no check has found a newer version, the Pixelblaze did not reply, or the firmware does not report it.
+        """
+        state = self.wsSendJson({"getUpgradeState": True}, expectedResponse="upgradeState")
+        if state is None: return None
+        return json.loads(state).get("upgradeState").get("target")
+
+    def repairFirmware(self):
+        """Repairs the installed firmware, as the Repair button in the webUI does (v3.18 and later). The Pixelblaze restarts on its own when it is done. Earlier firmware ignores the command."""
+        self.latestVersion = None
+        self.wsSendJson({"upgradeVersion": "repair"}, expectedResponse=None)
 
     def quietForUpdate(self) -> dict:
         """Ask the device to do as little as possible while it is being written.
@@ -2996,11 +3568,11 @@ class Pixelblaze:
 
     # --- SETTINGS menu: UPDATES section: convenience functions
 
-    def getVersion(self) -> float:
+    def getVersion(self) -> str:
         """Returns the firmware version of the Pixelblaze.
 
         Returns:
-            float: The firmware version, in major.minor format.
+            str: The firmware version, in major.minor format.
         """
         if self.latestVersion is None:
             self.latestVersion = self.getConfigSettings().get('ver', None)
@@ -3012,7 +3584,7 @@ class Pixelblaze:
         Returns:
             int: A positive integer representing the integer portion of the version number (e.g. for v3.24, returns 3).
         """
-        return math.trunc(float(self.getVersion()))
+        return self._versionMajorMinor()[0]
 
     def getVersionMinor(self) -> int:
         """Returns the minor version number.
@@ -3020,8 +3592,7 @@ class Pixelblaze:
         Returns:
             int: A positive integer representing the fractional portion of the version number (e.g. for v3.24, returns 24).
         """
-        version = self.getVersion().split('.')[1]
-        return int(version)
+        return self._versionMajorMinor()[1]
 
     # --- SETTINGS menu: BACKUPS section
 
@@ -3076,6 +3647,15 @@ class Pixelblaze:
         """
         self.wsSendJson({"learningUiMode": doLearningMode}, expectedResponse=None)
 
+    def setSavePatternOnButton(self, doSave: bool, *, saveToFlash: bool = False):
+        """Sets "Save pattern on button press" (v3 and later): the button remembers whichever pattern it lands on, so the Pixelblaze starts on it next time.
+
+        Args:
+            doSave (bool): True to save the pattern on button press.
+            saveToFlash (bool, optional): If True, the setting is stored in Flash memory; otherwise the value reverts on a reboot. Defaults to False.
+        """
+        self.wsSendJson({"savePatternOnButton": doSave, "save": saveToFlash}, expectedResponse=None)
+
     # --- ADVANCED menu: convenience functions
     """The Pixelblaze API has functions to 'set' individual property values, 
     but can only 'get' property values as part of a JSON dictionary containing all the settings
@@ -3118,6 +3698,18 @@ class Pixelblaze:
         if configSettings is None: configSettings = self.getConfigSettings()
         return configSettings.get('learningUiMode', None)
 
+    def getSavePatternOnButton(self, configSettings: dict = None) -> bool:
+        """Gets "Save pattern on button press" (v3 and later).
+
+        Args:
+            configSettings (dict, optional): If provided, extracts the value from the results of a previous call to `getConfigSettings`; otherwise, fetches the configSettings from the Pixelblaze anew. Defaults to None.
+
+        Returns:
+            bool: The setting, or None on firmware without it.
+        """
+        if configSettings is None: configSettings = self.getConfigSettings()
+        return configSettings.get('savePatternOnButton')
+
     # --- PRIVATE HELPER FUNCTIONS
 
     class deprecationReasons(IntEnum):
@@ -3158,6 +3750,29 @@ class Pixelblaze:
         Utility Method: Returns current time in milliseconds
         """
         return int(round(time.time() * 1000))
+
+    @staticmethod
+    def _secondsToMillis(seconds: float) -> int:
+        """
+        Utility Method: Converts a seconds value from the Pixelblaze API to this library's milliseconds, keeping None.
+        """
+        return None if seconds is None else round(seconds * 1000)
+
+    @staticmethod
+    def _parseVersion(version: str) -> tuple:
+        """
+        Utility Method: Splits a firmware version string into (major, minor). The parts are integers and
+        may be followed by a suffix, as in "3.71" and "4.0h".
+        """
+        match = re.match(r'(\d+)\.(\d+)', str(version))
+        if match is None: raise ValueError(f"unrecognized firmware version {version!r}")
+        return int(match.group(1)), int(match.group(2))
+
+    def _versionMajorMinor(self) -> tuple:
+        """
+        Utility Method: Returns this Pixelblaze's firmware version as (major, minor).
+        """
+        return Pixelblaze._parseVersion(self.getVersion())
 
     # --- LEGACY FUNCTIONS (may be deprecated, removed or altered in the near future)
     #
@@ -3398,6 +4013,9 @@ class PBB:
     def getFileList(self, fileTypes: fileTypes = fileTypes.fileAll) -> list[str]:
         """Returns a sorted list of the files contained in this PixelBlazeBackup.
 
+        A file under "/p/" or "/x/" is a pattern, or the settings of a pattern, only when it is named for
+        a pattern ID. Any other file there is a `fileOther`.
+
         Args:
             fileTypes (fileTypes, optional): An bitwise enumeration indicating the types of files to list. Defaults to fileTypes.fileAll.
 
@@ -3408,11 +4026,13 @@ class PBB:
         for fileName in json.loads(self.__textData.encode().decode('utf-8-sig'))['files']:
             # Filter the list depending on the fileTypes requested.
             # fileConfigs:
-            if fileName[1:] in ["config.json", "config2.json", "obconf.dat", "pixelmap.txt", "pixelmap.dat"]:
+            if fileName[1:] in ["config.json", "config2.json", "obconf.dat", "pixelmap.txt", "pixelmap.dat",
+                                "sensors.dat", "palettes.dat", "remotes.dat", "routes.dat", "inputs.dat"]:
                 if not bool(fileTypes & self.fileTypes.fileConfig):
                     continue
-            # filePatterns and filePatternSettings:
-            elif fileName.startswith("/p/"):
+            # filePatterns and filePatternSettings, which are named for a pattern ID. Any other file in these
+            # directories, such as the "/p/tmp" of a save that did not finish, is a fileOther.
+            elif (fileName.startswith("/p/") or fileName.startswith("/x/")) and Pixelblaze.isPatternId(fileName[3:].removesuffix(".c")):
                 if fileName.endswith(".c"):
                     # filePatternSettings:
                     if not bool(fileTypes & self.fileTypes.filePatternSetting):
@@ -3481,6 +4101,9 @@ class PBB:
         Args:
             fileName (str, optional): If specified, the filename of the Pixelblaze Binary Backup to be created; otherwise the originating Pixelblaze name is used. Defaults to None.
             explode (bool, optional): If specified, also exports the files within the Pixelblaze Binary Backup to a subdirectory. Defaults to False.
+
+        Raises:
+            ValueError: If the backup holds a file whose name leads out of that subdirectory.
         """
 
         def safeFilename(unsafeName):
@@ -3516,9 +4139,12 @@ class PBB:
                 patternPath = path.joinpath("Patterns/")
                 patternPath.mkdir(parents=True, exist_ok=True)
                 if fileName.endswith('.c'):
-                    # For pattern settings files, get the name from the original pattern.
-                    pbp = PBP.fromBytes(pathlib.Path(fileName[3:]).stem, self.getFile(fileName[:-2]))
-                    patternPath.joinpath(safeFilename(pbp.name)).with_suffix('.json').write_bytes(
+                    # For pattern settings files, get the name from the original pattern. Settings can
+                    # outlive their pattern, and are then named for the pattern ID.
+                    settingsName = pathlib.Path(fileName[3:]).stem
+                    if fileName[:-2] in self.getFileList(PBB.fileTypes.filePattern):
+                        settingsName = safeFilename(PBP.fromBytes(settingsName, self.getFile(fileName[:-2])).name)
+                    patternPath.joinpath(settingsName).with_suffix('.json').write_bytes(
                         self.getFile(fileName))
                 else:
                     pbp = PBP.fromBytes(pathlib.Path(fileName[3:]).stem, self.getFile(fileName))
@@ -3527,7 +4153,12 @@ class PBB:
                     pbp.explode(pbpPath)
             for fileName in self.getFileList(PBB.fileTypes.fileOther):
                 # And everything else (should just be the Icons) goes in the root directory...
-                path.joinpath(fileName[1:]).write_bytes(self.getFile(fileName))
+                otherPath = path.joinpath(fileName[1:])
+                # The name comes from the backup file, so it must not lead out of the subdirectory.
+                if not otherPath.resolve().is_relative_to(path.resolve()):
+                    raise ValueError(f"The backup has a file with a name that is not safe to export: {fileName}")
+                otherPath.parent.mkdir(parents=True, exist_ok=True)  # "/p/tmp" has a directory of its own
+                otherPath.write_bytes(self.getFile(fileName))
 
     def toIpAddress(self, ipAddress: str, *, proxyUrl: str = None, verbose: bool = False):
         """Restores the contents of this PixelBlazeBackup to a Pixelblaze identified by IP Address.
@@ -3544,18 +4175,63 @@ class PBB:
     def toPixelblaze(self, pb: Pixelblaze, *, verbose: bool = False):
         """Uploads the contents of this PixelBlazeBackup to the destination Pixelblaze.
 
+        v4 firmware stores patterns in a different file format than v2 and v3. A pattern in the other format is recompiled with the destination's compiler.
+
         Args:
             pb (Pixelblaze): A Pixelblaze object.
             verbose (bool, optional): A boolean specifying whether to print detailed progress statements. Defaults to False.
+
+        Raises:
+            ValueError: If a pattern cannot be converted, or if the destination firmware is older than 3.70 and a playlist in the backup names a pattern that the backup does not have. Nothing on the Pixelblaze has been changed.
         """
-        # Delete all the files that are currently loaded on the Pixelblaze (excepting the WebApp itself).
-        for filename in pb.getFileList(PBB.fileTypes.fileAll ^ PBB.fileTypes.fileSystem):
+        # Work out what to upload first. A pattern in the other firmware's file format is recompiled here, so
+        # that one that does not convert stops the restore before anything is deleted.
+        foreign, native = ("/p/", "/x/") if pb.getVersionMajor() >= 4 else ("/x/", "/p/")
+        patternFiles = self.getFileList(PBB.fileTypes.filePattern | PBB.fileTypes.filePatternSetting)
+        uploads = []
+        migrated = set()
+        failures = []
+        for filename in self.getFileList():
+            if filename in ["/index.html.gz", "/recovery.html.gz"]: continue
+            contents = self.getFile(filename)
+            if filename in patternFiles and filename.startswith(foreign):
+                patternId = filename[3:].removesuffix(".c")
+                if filename.endswith(".c"):
+                    if patternId in migrated: filename = f"{native}{patternId}.c"
+                else:
+                    try:
+                        pbp = PBP.fromBytes(patternId, contents)
+                        if pbp.needsRecompile(pb):
+                            contents = pbp.recompiled(pb).binaryData
+                            filename = f"{native}{patternId}"
+                            migrated.add(patternId)
+                    except Exception as e:
+                        failures.append(f"{filename} ({e})")
+            uploads.append((filename, contents))
+        if failures:
+            raise ValueError(f"Restore not started, could not convert {', '.join(failures)}")
+
+        # Firmware before 3.70 is soft-bricked by a playlist that names a pattern it cannot load, so such a
+        # playlist must not be on the Pixelblaze at any point, including when a restore stops part way.
+        # Playlists are therefore deleted first and uploaded last.
+        if (pb.getVersionMajor(), pb.getVersionMinor()) < (3, 70):
+            patternIds = {filename[3:] for filename, contents in uploads if filename.startswith(native) and Pixelblaze.isPatternId(filename[3:])}
+            missing = [f"{item.get('id')} (in {filename})" for filename, contents in uploads if filename.startswith("/l/")
+                       for item in json.loads(contents).get('items', []) if item.get('id') not in patternIds]
+            if missing:
+                raise ValueError(f"Restore not started, a playlist names patterns that are not in the backup: {', '.join(missing)}")
+
+        # Delete all the files that are currently loaded on the Pixelblaze, excepting the WebApp itself and
+        # config.json, which stays in place until the backup's copy overwrites it.
+        deletions = pb.getFileList(PBB.fileTypes.fileAll ^ PBB.fileTypes.fileSystem)
+        for filename in sorted(deletions, key=lambda filename: not filename.startswith("/l/")):
+            if filename == "/config.json": continue
             if verbose: print(f"  Deleting {filename}")
             pb.deleteFile(filename)
         # Upload everything that's in this PixelBlazeBackup to the Pixelblaze.
-        for filename in self.getFileList():
+        for filename, contents in sorted(uploads, key=lambda upload: upload[0].startswith("/l/")):
             if verbose: print(f"  Uploading {filename}")
-            pb.putFile(filename, self.getFile(filename))
+            pb.putFile(filename, contents)
         # Send a reboot command so the Pixelblaze will recognize the new configuration.
         if verbose: print(f"  Rebooting {pb.ipAddress}")
         pb.reboot()
@@ -3589,11 +4265,14 @@ class PBP:
     - [`jpeg()`](method-jpeg)
     - [`byteCode()`](method-bytecode)
     - [`sourceCode()`](method-sourcecode)
+    - [`version()`](method-version)
+    - [`binaryData()`](method-binarydata)
 
     **PERSISTENCE**
     - [`toFile()`](method-tofile)
     - [`toIpAddress()`](method-toipaddress)
     - [`toPixelblaze()`](method-topixelblaze)
+    - [`needsRecompile()`](method-needsrecompile)/[`recompiled()`](method-recompiled)
     - [`toEPE()`](method-toepe)
     - [`explode()`](method-explode)
 
@@ -3683,10 +4362,10 @@ class PBP:
         Returns:
             PBP: A new Pixelblaze Binary Pattern object.
         """
-        return PBP.fromBytes(patternId, pb.getFile(f"/p/{patternId}"))
+        return PBP.fromBytes(patternId, pb.getFile(pb.getPatternPath(patternId)))
 
     @staticmethod
-    def fromComponents(patternId: str, *, name: str, previewImage: bytes, byteCode: bytes, sourceCode: str) -> 'PBP':
+    def fromComponents(patternId: str, *, name: str, previewImage: bytes, byteCode: bytes, sourceCode: str, version: int = 2) -> 'PBP':
         """Creates and returns a new Pixelblaze Binary Pattern (PBP) by building it from individual components.
 
         Args:
@@ -3695,6 +4374,7 @@ class PBP:
             previewImage (bytes): JPEG preview image data.
             byteCode (bytes): Compiled bytecode.
             sourceCode (str): Pattern js source code (e.g. exported render function...).
+            version (int, optional): The pattern file format version: 2 for v2 and v3 firmware, 3 for v4. Defaults to 2.
 
         Returns:
             PBP: A new Pixelblaze Binary Pattern object.
@@ -3729,7 +4409,7 @@ class PBP:
         # Format: version, nameOffset, nameLength, jpegOffset, jpegLength,
         #         bytecodeOffset, bytecodeLength, sourceOffset, sourceLength
         header = struct.pack('<9I',
-            2,  # version (v3 firmware uses version 2)
+            version,  # version (2 on v2 and v3 firmware, 3 on v4)
             name_offset, name_length,
             jpeg_offset, jpeg_length,
             bytecode_offset, bytecode_length,
@@ -3795,6 +4475,24 @@ class PBP:
         offsets = struct.unpack('<9I', self.__binaryData[:36])
         return Pixelblaze._decompress_from_uint8array(self.__binaryData[offsets[7]:offsets[7] + offsets[8]])
 
+    @property
+    def version(self) -> int:
+        """Returns the file format version of this Pixelblaze Binary Pattern (PBP).
+
+        Returns:
+            int: 2 for v2 and v3 firmware, 3 for v4.
+        """
+        return struct.unpack('<I', self.__binaryData[:4])[0]
+
+    @property
+    def binaryData(self) -> bytes:
+        """Returns (as a collection of bytes) this Pixelblaze Binary Pattern (PBP) as stored on the Pixelblaze.
+
+        Returns:
+            bytes: The pattern file contents.
+        """
+        return self.__binaryData
+
     # Class methods:
     def toFile(self, fileName: str = None):
         """Saves this Pixelblaze Binary Pattern (PBP) to a file on disk.
@@ -3817,7 +4515,7 @@ class PBP:
             proxyUrl (str, optional): The url of a proxy, if required, in the format "protocol://ipAddress:port" (for example, "http://192.168.0.1:8888"). Defaults to None.
         """
         # Make a connection to the Pixelblaze.
-        with Pixelblaze(ipAddress, proxyUrl) as pb:
+        with Pixelblaze(ipAddress, proxyUrl=proxyUrl) as pb:
             self.toPixelblaze(pb)
 
     def toPixelblaze(self, pb: Pixelblaze):
@@ -3825,14 +4523,57 @@ class PBP:
 
         Args:
             pb (Pixelblaze): An active Pixelblaze object.
+
+        Raises:
+            ValueError: If the Pixelblaze refuses the pattern, or if firmware that reports the result of a save (v3.21 and later) does not report it.
         """
         # Send via WebSocket using Packet Type 1 (putSourceCode / SAVEPROGRAMSOURCEFILE)
         # The firmware expects: patternId (17 bytes) + binary blob
-        payload = self.__id.encode('utf-8') + self.__binaryData
+        pbp = self
+        if self.needsRecompile(pb):
+            pbp = self.recompiled(pb)
+        payload = pbp.__id.encode('utf-8') + pbp.__binaryData
+        response = pb.wsSendBinary(pb.messageTypes.putSourceCode, payload, expectedResponse="ack")
+        # From v3.21 the ack of the last chunk carries saveProgramSourceFile, the result of the save, which is
+        # how the webUI knows the pattern was saved. An ack without it is not the result.
+        if (pb.getVersionMajor(), pb.getVersionMinor()) >= (3, 21):
+            if response is not None and 'saveProgramSourceFile' not in json.loads(response):
+                response = pb.wsReceive(textKeys={"saveProgramSourceFile"}, timeout=pb.default_binary_ack_timeout)
+            if response is None:
+                raise ValueError(f"Pixelblaze did not confirm that it saved pattern {self.__id}")
+        if response is not None and json.loads(response).get('saveProgramSourceFile') is False:
+            raise ValueError(f"Pixelblaze refused to save pattern {self.__id}")
 
-        # Pattern binary sending was often failing until we switched to
-        # fire-and-forget chunked send with no per-chunk ack waiting.
-        pb.wsSendBinaryChunked(pb.messageTypes.putSourceCode, payload)
+    def needsRecompile(self, pb: Pixelblaze) -> bool:
+        """Returns whether this pattern's file format differs from the one a Pixelblaze's firmware uses.
+
+        Args:
+            pb (Pixelblaze): The Pixelblaze the pattern would be sent to.
+
+        Returns:
+            bool: True if the pattern must be recompiled before that Pixelblaze can load it.
+        """
+        return (self.version == 3) != (pb.getProgramFileVersion() == 3)
+
+    def recompiled(self, pb: Pixelblaze) -> 'PBP':
+        """Returns a copy of this pattern compiled for a Pixelblaze's firmware, keeping the id, name, preview and source.
+
+        Args:
+            pb (Pixelblaze): The Pixelblaze whose compiler and file format to use.
+
+        Returns:
+            PBP: The recompiled pattern.
+        """
+        offsets = struct.unpack('<9I', self.__binaryData[:36])
+        sources = self.__binaryData[offsets[7]:offsets[7] + offsets[8]]
+        byteCode = pb.compilePattern(json.loads(self.sourceCode)['main'])
+        parts = [self.name.encode('utf-8'), self.jpeg, byteCode, sources]
+        header = [pb.getProgramFileVersion()]
+        offset = 36
+        for part in parts:
+            header += [offset, len(part)]
+            offset += len(part)
+        return PBP(self.__id, struct.pack('<9I', *header) + b''.join(parts))
 
     def toEPE(
             self) -> 'EPE':  # 'Quoted' to defer resolution of forward reference; or could use 'from __future__ import annotations'

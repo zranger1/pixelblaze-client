@@ -1527,7 +1527,8 @@ def cp(pb: Pixelblaze, source, dest, write):
     \b
     Examples (download from Pixelblaze):
         pb cp /config.json                    # Save as ./config.json
-        pb cp /p/abc123                       # Save as ./abc123
+        pb cp /p/abc123                       # Save as ./abc123 (v2/v3 pattern)
+        pb cp /x/abc123                       # Save as ./abc123 (v4 pattern)
         pb cp /config.json my_config.json     # Save as ./my_config.json
         pb cp /p/abc123 patterns/             # Save as ./patterns/abc123
 
@@ -1600,13 +1601,14 @@ def rm(pb: Pixelblaze, files):
     Remove one or more files or patterns from the Pixelblaze.
 
     FILES can be paths on the Pixelblaze (e.g., /config.json) or pattern IDs.
-    If a FILE looks like a pattern ID, it's treated as /p/<id>.
+    If a FILE looks like a pattern ID, it's deleted as a pattern.
 
     \b
     Examples:
         pb rm /config.json           # Remove a file
         pb rm abc123456789012       # Remove a pattern (by ID)
-        pb rm /p/abc123456789012    # Remove a pattern (by full path)
+        pb rm /p/abc123456789012    # Remove a pattern (by full path, v2/v3)
+        pb rm /x/abc123456789012    # Remove a pattern (by full path, v4)
         pb rm abc123 def456 /data.json  # Remove multiple items
     """
     for file in files:
@@ -1637,17 +1639,20 @@ def ws(pb: Pixelblaze, json, expect):
 
     JSON_DATA is the JSON object to send (as a string).
 
+    --expect names a key carried by the reply. Without it, the next text frame the Pixelblaze
+    sends (other than statistics) is printed, which may be unrelated to the command.
+
     \b
     Examples:
-        pb ws '{ping:true}'
-        pb ws '{"getConfig":true}' --expect config
+        pb ws '{ping:true}' --expect ack
+        pb ws '{"getConfig":true}' --expect pixelCount
         pb ws '{brightness:0.5, save:false}'
-        pb ws '{activeProgramId:"abc123", save:true}'
+        pb ws '{activeProgramId:"abc123", save:true}' --expect activeProgram
         pb ws '{'getPlaylist':"_defaultplaylist_"}' --expect playlist
     """
     json_obj = parse_json(json)
 
-    # Send the websocket message, if no --expect is provided, wait for any non-chatty text response
+    # Send the websocket message. Without --expect, print the next text frame that is not statistics.
     if expect == "stats":
         expect = pb.messageTypes.specialStats
     response = pb.wsSendJson(json_obj, expectedResponse=expect, waitForAnyResponse=(expect is None))
@@ -1843,7 +1848,7 @@ def pbb(ctx, output_file, quiet, decode, binary):
                     decoded = base64.b64decode(b64_content)
 
                     # Check if it's a PBP (Pixelblaze Binary Pattern) file
-                    if filename.startswith('/p/') and len(decoded) > 36:
+                    if filename.startswith(('/p/', '/x/')) and len(decoded) > 36:
                         try:
                             # Parse PBP format
                             pbp = PBP.fromBytes(filename.split('/')[-1], decoded)
@@ -1998,7 +2003,7 @@ def show():
         if cached_compilers:
             log(f"\nCached compilers ({len(cached_compilers)}):")
             for compiler_file in sorted(cached_compilers):
-                version = compiler_file.stem
+                version = compiler_file.stem.removesuffix('.compiler')
                 size_kb = compiler_file.stat().st_size / 1024
                 log(f"  - Version {version} ({size_kb:.1f} KB)")
         else:
