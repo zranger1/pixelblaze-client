@@ -35,10 +35,11 @@ This module contains the following classes:
 #
 # ----------------------------------------------------------------------------
 
-__version__ = "1.1.8"
+__version__ = "1.2.0"
 
 # | Version | Date       | Author        | Comment
 # |---------|------------|---------------|--------------------------------------------------
+# |  v1.2.0 | 12/10/2026 | simap         | Add Pixelblaze v4 support!   
 # |  v1.1.8 | 09/02/2025 | zranger1,     | Fix gh issue #28, (lightweight enumerator)
 # |  v1.1.6 | 09/02/2025 | TheMariday,   | Fix expander data bug, remove unused imports
 # |         |            | zwily,        | replace py-mini-racer with mini-racer
